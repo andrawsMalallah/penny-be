@@ -552,3 +552,26 @@ class DebtTests(TestCase):
         self.assertEqual(self.pay(settled, amount="30.00").status_code, 201)
         self.assertEqual(self.listed(due_by="2026-02-01"), [near])
         self.assertEqual(self.client.get(self.root, {"due_by": "x"}).status_code, 400)
+
+    def test_by_person_keeps_each_persons_debts_together(self) -> None:
+        settled_only = self.debt(person_name="Omar", due_date="2026-01-15", amount="30.00").json()
+        self.assertEqual(self.pay(settled_only, amount="30.00").status_code, 201)
+        undated = self.debt(person_name="Aaron").json()["id"]
+        later = self.debt(person_name="Bana", due_date="2026-03-01").json()["id"]
+        ziad_undated = self.debt(person_name="Ziad").json()["id"]
+        ziad_near = self.debt(person_name="Ziad", due_date="2026-02-01").json()["id"]
+        ziad_settled = self.debt(person_name="Ziad", due_date="2026-01-10", amount="30.00").json()
+        self.assertEqual(self.pay(ziad_settled, amount="30.00").status_code, 201)
+
+        open_debts = [ziad_near, ziad_undated, later, undated]
+        self.assertEqual(self.listed(by_person="true"), open_debts)
+        self.assertEqual(
+            self.listed(by_person="true", status="all"),
+            [ziad_near, ziad_undated, ziad_settled["id"], later, undated, settled_only["id"]],
+        )
+        self.assertEqual(
+            self.listed(by_person="true", status="settled"),
+            [settled_only["id"], ziad_settled["id"]],
+        )
+        # Other lists keep the closest due date first, whoever it belongs to.
+        self.assertEqual(self.listed(), [ziad_near, later, undated, ziad_undated])

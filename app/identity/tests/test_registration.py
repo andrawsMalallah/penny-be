@@ -9,6 +9,7 @@ from django.test import TestCase
 from django.utils import timezone
 from rest_framework.test import APIClient
 
+from app.finance.models import ExpenseCategory
 from app.identity.models import EmailVerification, Registration, User
 from app.identity.services.registration import prepare_code, send_registration_code
 
@@ -54,6 +55,7 @@ class RegistrationTests(TestCase):
         user = User.objects.get()
         self.assertTrue(user.email_verified)
         self.assertTrue(user.check_password(self.data["password"]))
+        self.assertEqual(ExpenseCategory.objects.filter(user=user).count(), 0)
         self.assertNotIn("password", self.client.get("/api/v1/auth/me/").json())
         self.assertEqual(EmailVerification.objects.get().code_hash, "")
         self.assertEqual(Registration.objects.get().password_hash, "")

@@ -102,6 +102,7 @@ class ScheduleSerializer(serializers.ModelSerializer):
     opening_date = serializers.DateField(source="account.opening.effective_date")
     category_name_en = serializers.CharField(source="category.name_en", default="")
     category_name_ar = serializers.CharField(source="category.name_ar", default="")
+    category_icon = serializers.CharField(source="category.icon", default="")
     category_archived = serializers.BooleanField(source="category.archived", default=False)
 
     class Meta:
@@ -117,6 +118,7 @@ class ScheduleSerializer(serializers.ModelSerializer):
             "category",
             "category_name_en",
             "category_name_ar",
+            "category_icon",
             "category_archived",
             "currency",
             "amount",

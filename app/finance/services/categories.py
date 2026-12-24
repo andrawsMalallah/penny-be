@@ -10,15 +10,42 @@ from app.finance.services.recurring import unfinished_plans
 from app.identity.models import User
 from app.identity.services.locks import lock_user
 
+# The frontend draws these names; add a new one in both places.
+CATEGORY_ICONS = (
+    "shopping-basket",
+    "utensils",
+    "coffee",
+    "bus",
+    "car",
+    "fuel",
+    "house",
+    "lightbulb",
+    "wifi",
+    "smartphone",
+    "heart-pulse",
+    "pill",
+    "shopping-bag",
+    "shirt",
+    "gift",
+    "clapperboard",
+    "gamepad",
+    "graduation-cap",
+    "baby",
+    "paw-print",
+    "plane",
+    "briefcase",
+    "wrench",
+    "shapes",
+)
 STARTER_CATEGORIES = (
-    ("Food & groceries", "الطعام والبقالة"),
-    ("Transport", "المواصلات"),
-    ("Housing & bills", "السكن والفواتير"),
-    ("Health", "الصحة"),
-    ("Shopping", "التسوق"),
-    ("Entertainment", "الترفيه"),
-    ("Education", "التعليم"),
-    ("Other", "أخرى"),
+    ("Food & groceries", "الطعام والبقالة", "shopping-basket"),
+    ("Transport", "المواصلات", "bus"),
+    ("Housing & bills", "السكن والفواتير", "house"),
+    ("Health", "الصحة", "heart-pulse"),
+    ("Shopping", "التسوق", "shopping-bag"),
+    ("Entertainment", "الترفيه", "clapperboard"),
+    ("Education", "التعليم", "graduation-cap"),
+    ("Other", "أخرى", "shapes"),
 )
 
 
@@ -35,14 +62,15 @@ def category_name_contains(search: str, prefix: str = "") -> Q:
 
 @transaction.atomic
 def initialize_categories(user: User) -> None:
+    """Add the standard categories for a user who asks for them and has none yet."""
     # All category writes share the finance user lock, including first-use setup.
     lock_user(user)
-    if CategorySetup.objects.filter(user=user).exists():
+    if CategorySetup.objects.filter(user=user).exists() or categories_for(user).exists():
         return
     ExpenseCategory.objects.bulk_create(
         [
-            ExpenseCategory(user=user, name_en=english, name_ar=arabic)
-            for english, arabic in STARTER_CATEGORIES
+            ExpenseCategory(user=user, name_en=english, name_ar=arabic, icon=icon)
+            for english, arabic, icon in STARTER_CATEGORIES
         ]
     )
     CategorySetup.objects.create(user=user)
@@ -51,7 +79,6 @@ def initialize_categories(user: User) -> None:
 @transaction.atomic
 def save_category(user: User, values: dict, category_id: int | None = None) -> ExpenseCategory:
     lock_user(user)
-    initialize_categories(user)
     category = (
         get_object_or_404(categories_for(user), pk=category_id)
         if category_id is not None
@@ -72,6 +99,7 @@ def save_category(user: User, values: dict, category_id: int | None = None) -> E
                 {field: ["This name is already used, including archived categories."]}
             )
         setattr(category, field, name)
+    category.icon = values.get("icon", category.icon)
     category.save()
     return category
 

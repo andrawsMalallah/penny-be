@@ -74,6 +74,7 @@ def budget_rows(
             "category": category.pk,
             "name_en": category.name_en,
             "name_ar": category.name_ar,
+            "icon": category.icon,
             "archived": category.archived,
             "month": month.isoformat()[:7],
             "version": schedule.version if schedule else 0,

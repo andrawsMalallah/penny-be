@@ -73,6 +73,7 @@ class DebtFilterSerializer(StrictSerializer):
     currency = serializers.ChoiceField(choices=Currency.choices, required=False)
     status = serializers.ChoiceField(choices=["open", "settled", "all"], default="open")
     due_by = serializers.DateField(input_formats=["%Y-%m-%d"], required=False)
+    by_person = serializers.BooleanField(default=False)
 
 
 class DebtPersonFilterSerializer(StrictSerializer):

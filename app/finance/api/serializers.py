@@ -14,6 +14,7 @@ from app.finance.models import (
     OpeningBalance,
     TransactionKind,
 )
+from app.finance.services.categories import CATEGORY_ICONS
 
 
 class StrictSerializer(serializers.Serializer):
@@ -45,6 +46,7 @@ class NameInputSerializer(StrictSerializer):
 class CategoryInputSerializer(StrictSerializer):
     name_en = RecordNameField(allow_blank=True, default="")
     name_ar = RecordNameField(allow_blank=True, default="")
+    icon = serializers.ChoiceField(choices=CATEGORY_ICONS, allow_blank=True, required=False)
 
     def validate(self, attrs: dict) -> dict:
         if not attrs["name_en"] and not attrs["name_ar"]:
@@ -55,7 +57,7 @@ class CategoryInputSerializer(StrictSerializer):
 class CategorySerializer(serializers.ModelSerializer):
     class Meta:
         model = ExpenseCategory
-        fields = ["id", "name_en", "name_ar", "archived"]
+        fields = ["id", "name_en", "name_ar", "icon", "archived"]
         read_only_fields = fields
 
 
@@ -231,6 +233,7 @@ class ActivityFilterSerializer(StrictSerializer):
     category = serializers.IntegerField(min_value=1, required=False)
     account_search = SearchField()
     category_search = SearchField()
+    note_search = SearchField()
     kind = serializers.ChoiceField(choices=TransactionKind.choices, required=False)
     currency = serializers.ChoiceField(choices=Currency.choices, required=False)
     start = serializers.DateField(input_formats=["%Y-%m-%d"], required=False)
@@ -264,6 +267,7 @@ class TransactionSerializer(serializers.ModelSerializer):
     account_archived = serializers.BooleanField(source="account.archived")
     category_name_en = serializers.CharField(source="category.name_en", default="")
     category_name_ar = serializers.CharField(source="category.name_ar", default="")
+    category_icon = serializers.CharField(source="category.icon", default="")
     category_archived = serializers.BooleanField(source="category.archived", default=False)
     opening_date = serializers.DateField(source="account.opening.effective_date")
 
@@ -284,6 +288,7 @@ class TransactionSerializer(serializers.ModelSerializer):
             "category",
             "category_name_en",
             "category_name_ar",
+            "category_icon",
             "category_archived",
             "kind",
             "currency",

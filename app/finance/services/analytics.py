@@ -232,7 +232,13 @@ def breakdown(user: User, section: str, period: dict | None = None) -> QuerySet:
         return (
             spending_for(user, period)
             .order_by()
-            .values("category", "category__name_en", "category__name_ar", "category__archived")
+            .values(
+                "category",
+                "category__name_en",
+                "category__name_ar",
+                "category__icon",
+                "category__archived",
+            )
             .annotate(
                 **{
                     currency: Coalesce(
@@ -243,7 +249,8 @@ def breakdown(user: User, section: str, period: dict | None = None) -> QuerySet:
                     for currency in CURRENCIES
                 }
             )
-            .order_by("category")
+            # The most spent first; IQD decides, because the currencies cannot be compared.
+            .order_by(*(f"-{currency}" for currency in CURRENCIES), "category")
         )
     return (
         outstanding_for(user)

@@ -8,7 +8,13 @@ from django.shortcuts import get_object_or_404
 from django.utils import timezone
 from rest_framework.exceptions import APIException, ValidationError
 
-from app.finance.models import Account, ExpenseCategory, MoneyTransaction, TransactionKind
+from app.finance.models import (
+    Account,
+    Currency,
+    ExpenseCategory,
+    MoneyTransaction,
+    TransactionKind,
+)
 from app.finance.services.exchanges import MAX_MONEY, exchange_amount, received_currency
 from app.identity.models import User, UserSettings
 from app.identity.services.locks import lock_user
@@ -42,6 +48,8 @@ def transactions_for(user: User, filters: dict | None = None) -> QuerySet[MoneyT
         queryset = queryset.filter(
             Q(category__name_en__icontains=search) | Q(category__name_ar__icontains=search)
         )
+    if values.get("note_search"):
+        queryset = queryset.filter(note__icontains=values["note_search"])
     if "currency" in values:
         queryset = queryset.filter(Q(currency=values["currency"]) | Q(kind="exchange"))
     for field in ("category", "kind"):
@@ -52,6 +60,24 @@ def transactions_for(user: User, filters: dict | None = None) -> QuerySet[MoneyT
     if "end" in values:
         queryset = queryset.filter(date__lte=values["end"])
     return queryset
+
+
+def day_totals(entries: QuerySet[MoneyTransaction], days: set[date]) -> list[dict]:
+    """Income and spending of each whole day, newest first. Moved and debt money is neither."""
+    totals: dict[date, dict] = {}
+    rows = (
+        entries.filter(date__in=days, kind__in=[TransactionKind.INCOME, TransactionKind.EXPENSE])
+        .order_by()
+        .values("date", "currency", "kind")
+        .annotate(total=Sum("amount"))
+    )
+    for row in rows:
+        day = totals.setdefault(
+            row["date"],
+            {currency: {"income": "0.00", "expense": "0.00"} for currency in Currency.values},
+        )
+        day[row["currency"]][row["kind"]] = f"{row['total']:.2f}"
+    return [{"date": day.isoformat(), **totals[day]} for day in sorted(totals, reverse=True)]
 
 
 def opening_date(recorded_at: datetime, zone: str) -> date:

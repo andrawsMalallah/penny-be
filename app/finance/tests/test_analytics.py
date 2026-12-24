@@ -181,6 +181,15 @@ class AnalyticsTests(TestCase):
         groups = self.get("groups/").json()["results"]
         self.assertEqual(next(row for row in groups if row["group"] is None)["USD"], "77.50")
 
+    def test_categories_list_the_most_spent_first(self) -> None:
+        self.entry("expense", "10.00")
+        for name, currency, amount in (("Rent", "IQD", "900.00"), ("Books", "USD", "7.00")):
+            category = ExpenseCategory.objects.create(user=self.user, name_en=name, name_ar=name)
+            entry = self.entry("expense", amount, currency)
+            MoneyTransaction.objects.filter(pk=entry.pk).update(category=category)
+        rows = self.get("categories/").json()["results"]
+        self.assertEqual([row["category_name_en"] for row in rows], ["Rent", "Food", "Books"])
+
     def test_categories_group_by_id_with_bilingual_names_and_full_period_total(self) -> None:
         self.entry("expense", "20.25")
         self.entry("expense", "10.75")
@@ -194,6 +203,7 @@ class AnalyticsTests(TestCase):
                     "category": self.category.pk,
                     "category_name_en": "Food",
                     "category_name_ar": "طعام",
+                    "category_icon": "",
                     "category_archived": True,
                     "IQD": "31.00",
                     "USD": "5.50",

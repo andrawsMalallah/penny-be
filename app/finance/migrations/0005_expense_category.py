@@ -30,6 +30,7 @@ class Migration(migrations.Migration):
                 ),
                 ("name_en", models.CharField(blank=True, max_length=100)),
                 ("name_ar", models.CharField(blank=True, max_length=100)),
+                ("icon", models.CharField(blank=True, default="", max_length=30)),
                 ("archived", models.BooleanField(default=False)),
             ],
             options={

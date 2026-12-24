@@ -1,3 +1,4 @@
+from datetime import date
 from uuid import uuid4
 
 from django.http import FileResponse
@@ -16,6 +17,7 @@ from app.finance.api.serializers import (
     TransactionUpdateSerializer,
 )
 from app.finance.services.ledger import (
+    day_totals,
     delete_transaction,
     save_transaction,
     transactions_for,
@@ -33,7 +35,12 @@ class TransactionRequestIdView(ProtectedAPIView):
 class TransactionListView(ProtectedAPIView):
     def get(self, request: Request) -> Response:
         values = validated_input(TransactionFilterSerializer, request.query_params)
-        return paginated(transactions_for(request.user, values), TransactionSerializer, request)
+        entries = transactions_for(request.user, values)
+        response = paginated(entries, TransactionSerializer, request)
+        # A day can continue on the next page, so its total cannot come from this page alone.
+        days = {date.fromisoformat(row["date"]) for row in response.data["results"]}
+        response.data["day_totals"] = day_totals(entries, days)
+        return response
 
     def post(self, request: Request) -> Response:
         values = validated_input(TransactionCreateSerializer, request.data)

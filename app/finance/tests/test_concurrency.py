@@ -81,7 +81,7 @@ class AccountConcurrencyTests(TransactionTestCase):
             lambda: save_category(self.user, {"name_en": "PETS", "name_ar": ""}),
         )
         self.assertEqual(sorted(results), [False, True])
-        self.assertEqual(ExpenseCategory.objects.filter(user=self.user).count(), 9)
+        self.assertEqual(ExpenseCategory.objects.filter(user=self.user).count(), 1)
 
     def test_simultaneous_same_name_creates_only_one_complete_account(self) -> None:
         values = {**self.values, "name": "New account"}

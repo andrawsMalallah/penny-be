@@ -69,6 +69,8 @@ class ExpenseCategory(models.Model):
     user = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.CASCADE)
     name_en = models.CharField(max_length=100, blank=True)
     name_ar = models.CharField(max_length=100, blank=True)
+    # A name from CATEGORY_ICONS; blank shows the first letter of the category's name.
+    icon = models.CharField(max_length=30, blank=True, default="")
     archived = models.BooleanField(default=False)
 
     class Meta:

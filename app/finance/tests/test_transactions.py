@@ -222,6 +222,67 @@ class TransactionTests(TestCase):
             self.client.get(self.root, {"category_search": "x" * 101}).status_code, 400
         )
 
+    def test_note_search_filters_activity(self) -> None:
+        self.create(note="December Salary")
+        self.create(note="Gift")
+        found = self.client.get(self.root, {"note_search": "salary"}).json()
+        self.assertEqual([row["note"] for row in found["results"]], ["December Salary"])
+        self.assertEqual(self.client.get(self.root, {"note_search": ""}).json()["count"], 2)
+        self.assertEqual(self.client.get(self.root, {"note_search": "x" * 101}).status_code, 400)
+        self.client.force_login(self.other)
+        self.assertEqual(self.client.get(self.root, {"note_search": "salary"}).json()["count"], 0)
+
+    def test_day_totals_cover_the_whole_day_on_every_page_it_touches(self) -> None:
+        for _ in range(11):
+            self.create(amount="5.10")
+        self.expense(amount="1.05")
+        self.expense(amount="2.00", currency="USD")
+        self.create(amount="7.00", date="2026-01-01")
+        whole_day = {
+            "date": "2026-01-02",
+            "IQD": {"income": "56.10", "expense": "1.05"},
+            "USD": {"income": "0.00", "expense": "2.00"},
+        }
+        first = self.client.get(self.root).json()
+        self.assertEqual(first["day_totals"], [whole_day])
+        second = self.client.get(self.root, {"page": 2}).json()
+        self.assertEqual(second["day_totals"][0], whole_day)
+        self.assertEqual(
+            second["day_totals"][1],
+            {
+                "date": "2026-01-01",
+                "IQD": {"income": "7.00", "expense": "0.00"},
+                "USD": {"income": "0.00", "expense": "0.00"},
+            },
+        )
+
+    def test_day_totals_follow_filters_and_leave_out_moved_money(self) -> None:
+        savings = save_account(
+            self.user,
+            {
+                "name": "Savings",
+                "group": None,
+                "opening_iqd": Decimal("0"),
+                "opening_usd": Decimal("0"),
+            },
+        )
+        OpeningBalance.objects.filter(account=savings).update(effective_date=date(2026, 1, 1))
+        self.create(amount="9.00")
+        removed = self.create(amount="4.00").json()
+        self.post(f"{removed['id']}/delete/", {"version": 1})
+        moved = self.create(kind="transfer", destination=savings.pk, amount="3.00")
+        self.assertEqual(moved.status_code, 201)
+        self.expense(amount="2.00")
+        [totals] = self.client.get(self.root).json()["day_totals"]
+        self.assertEqual(totals["IQD"], {"income": "9.00", "expense": "2.00"})
+        [spent] = self.client.get(self.root, {"kind": "expense"}).json()["day_totals"]
+        self.assertEqual(spent["IQD"], {"income": "0.00", "expense": "2.00"})
+        self.assertEqual(self.client.get(self.root, {"kind": "exchange"}).json()["day_totals"], [])
+
+    def test_entries_carry_the_icon_of_their_category(self) -> None:
+        self.assertEqual(self.expense(amount="1.00").json()["category_icon"], self.category.icon)
+        self.assertEqual(self.create().json()["category_icon"], "")
+
     def test_foreign_accounts_categories_and_transaction_boundaries(self) -> None:
         foreign = save_account(
             self.other,

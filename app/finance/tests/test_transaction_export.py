@@ -70,6 +70,12 @@ class TransactionExportTests(TransactionTestCase):
         rows = self.document(**filters)
         self.assertEqual(len(rows), 2)
 
+    def test_note_search_matches_export_count_and_rows(self) -> None:
+        self.create(note="December salary")
+        self.create(note="Gift")
+        rows = self.document(note_search="SALARY")
+        self.assertEqual([row[-1] for row in rows[1:]], ["December salary"])
+
     def test_shared_filters_include_transfer_destination_and_both_exchange_currencies(self) -> None:
         destination = save_account(
             self.user,

@@ -5,7 +5,11 @@ from django.test import TestCase
 from rest_framework.test import APIClient
 
 from app.finance.models import CategorySetup, ExpenseCategory
-from app.finance.services.categories import STARTER_CATEGORIES, initialize_categories
+from app.finance.services.categories import (
+    CATEGORY_ICONS,
+    STARTER_CATEGORIES,
+    initialize_categories,
+)
 from app.identity.models import User
 
 
@@ -37,10 +41,35 @@ class CategoryTests(TestCase):
         self.assertEqual(self.post("initialize/").status_code, 204)
         self.assertEqual(CategorySetup.objects.count(), 1)
         self.assertEqual(
-            list(ExpenseCategory.objects.values_list("name_en", "name_ar")),
+            list(ExpenseCategory.objects.values_list("name_en", "name_ar", "icon")),
             list(STARTER_CATEGORIES),
         )
         self.assertEqual(self.client.get(self.root).json()["count"], 8)
+
+    def test_own_category_never_brings_the_standard_ones(self) -> None:
+        self.assertEqual(self.post("", {"name_en": "Transport"}).status_code, 201)
+        self.assertEqual(self.client.get(self.root).json()["count"], 1)
+        self.assertEqual(self.post("initialize/").status_code, 204)
+        self.assertEqual(self.client.get(self.root).json()["count"], 1)
+
+    def test_starter_categories_come_with_icons(self) -> None:
+        self.post("initialize/")
+        icons = [row["icon"] for row in self.client.get(self.root).json()["results"]]
+        self.assertEqual(len(set(icons)), 8)
+        self.assertLessEqual(set(icons), set(CATEGORY_ICONS))
+
+    def test_icon_is_optional_kept_when_omitted_and_removable(self) -> None:
+        plain = self.post("", {"name_en": "Pets"}).json()
+        self.assertEqual(plain["icon"], "")
+        chosen = self.post(f"{plain['id']}/", {"name_en": "Pets", "icon": "paw-print"}).json()
+        self.assertEqual(chosen["icon"], "paw-print")
+        renamed = self.post(f"{plain['id']}/", {"name_en": "Animals"}).json()
+        self.assertEqual(renamed["icon"], "paw-print")
+        removed = self.post(f"{plain['id']}/", {"name_en": "Animals", "icon": ""}).json()
+        self.assertEqual(removed["icon"], "")
+        refused = self.post("", {"name_en": "Other pets", "icon": "<svg>"})
+        self.assertEqual(refused.status_code, 400)
+        self.assertIn("icon", refused.json())
 
     def test_search_matches_either_language_and_stays_private(self) -> None:
         ExpenseCategory.objects.create(user=self.user, name_en="Groceries", name_ar="بقالة")
@@ -75,7 +104,7 @@ class CategoryTests(TestCase):
         ]:
             response = self.post(values=values)
             self.assertEqual(response.status_code, 201)
-            self.assertEqual(set(response.json()), {"id", "name_en", "name_ar", "archived"})
+            self.assertEqual(set(response.json()), {"id", "name_en", "name_ar", "icon", "archived"})
         self.assertTrue(ExpenseCategory.objects.filter(name_en="Pets", name_ar="").exists())
         self.assertTrue(ExpenseCategory.objects.filter(name_en="", name_ar="هدايا").exists())
 

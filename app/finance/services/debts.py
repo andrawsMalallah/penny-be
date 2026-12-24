@@ -13,6 +13,7 @@ from django.db.models import (
     OuterRef,
     Q,
     QuerySet,
+    Subquery,
     Sum,
     Value,
     When,
@@ -67,14 +68,32 @@ def debts_for(user: User) -> QuerySet[Debt]:
     )
 
 
+CLOSEST_DUE = (
+    Case(When(remaining__gt=0, then=0), default=1),
+    F("due_date").asc(nulls_last=True),
+    "person__name",
+    "-date",
+    "-id",
+)
+
+
 def closest_due_first(debts: QuerySet[Debt]) -> QuerySet[Debt]:
     """Debts still open by their due date, then those without one, then settled debts."""
-    return debts.order_by(
-        Case(When(remaining__gt=0, then=0), default=1),
-        F("due_date").asc(nulls_last=True),
+    return debts.order_by(*CLOSEST_DUE)
+
+
+def grouped_by_person(debts: QuerySet[Debt]) -> QuerySet[Debt]:
+    """Each person's debts together, starting with whoever has the closest open due date."""
+    open_debts = debts.filter(person=OuterRef("person"), remaining__gt=0)
+    due_dates = open_debts.order_by(F("due_date").asc(nulls_last=True)).values("due_date")
+    return debts.annotate(
+        person_has_open=Exists(open_debts), person_closest_due=Subquery(due_dates[:1])
+    ).order_by(
+        "-person_has_open",
+        F("person_closest_due").asc(nulls_last=True),
         "person__name",
-        "-date",
-        "-id",
+        "person_id",
+        *CLOSEST_DUE,
     )
 
 

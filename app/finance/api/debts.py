@@ -25,6 +25,7 @@ from app.finance.services.debts import (
     delete_debt,
     delete_person,
     delete_repayment,
+    grouped_by_person,
     people_for,
     rename_person,
     repayments_for,
@@ -82,7 +83,8 @@ class DebtListView(ProtectedAPIView):
             queryset = queryset.filter(remaining=0)
         if "due_by" in values:
             queryset = queryset.filter(due_date__lte=values["due_by"])
-        return paginated(closest_due_first(queryset), DebtSerializer, request)
+        in_order = grouped_by_person if values["by_person"] else closest_due_first
+        return paginated(in_order(queryset), DebtSerializer, request)
 
     def post(self, request: Request) -> Response:
         values = validated_input(DebtCreateSerializer, request.data)
