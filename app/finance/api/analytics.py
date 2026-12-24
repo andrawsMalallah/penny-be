@@ -7,21 +7,19 @@ from rest_framework.request import Request
 from rest_framework.response import Response
 
 import app.finance.services.analytics as analytics
-from app.finance.api.serializers import StrictSerializer, valid_timezone
+from app.api_helpers import TimezoneField, validated_input
+from app.finance.api.serializers import StrictSerializer
 from app.identity.api.views import ProtectedAPIView
-from app.identity.models import User
+from app.identity.services.locks import lock_user
 
 
 class ReportInputSerializer(StrictSerializer):
     period = serializers.ChoiceField(
         choices=["this_month", "previous_month", "this_year", "custom"], default="this_month"
     )
-    timezone = serializers.CharField(max_length=100)
+    timezone = TimezoneField()
     start = serializers.DateField(required=False, input_formats=["%Y-%m-%d"])
     end = serializers.DateField(required=False, input_formats=["%Y-%m-%d"])
-
-    def validate_timezone(self, value: str) -> str:
-        return valid_timezone(value)
 
     def validate(self, attrs: dict) -> dict:
         if attrs["period"] != "custom" and ("start" in attrs or "end" in attrs):
@@ -38,10 +36,9 @@ class BreakdownInputSerializer(ReportInputSerializer):
 class AnalyticsView(ProtectedAPIView):
     @transaction.atomic
     def get(self, request: Request) -> Response:
-        serializer = ReportInputSerializer(data=request.query_params)
-        serializer.is_valid(raise_exception=True)
-        period = analytics.report_period(serializer.validated_data)
-        User.objects.select_for_update().get(pk=request.user.pk)
+        values = validated_input(ReportInputSerializer, request.query_params)
+        period = analytics.report_period(values)
+        # The summary takes the user lock, which then covers the breakdowns below too.
         report = analytics.summary(request.user, period)
         report["breakdowns"] = {}
         for section in ("accounts", "groups", "categories", "people"):
@@ -63,10 +60,9 @@ class AnalyticsView(ProtectedAPIView):
 class AnalyticsBreakdownView(ProtectedAPIView):
     @transaction.atomic
     def get(self, request: Request, section: str) -> Response:
-        serializer = BreakdownInputSerializer(data=request.query_params)
-        serializer.is_valid(raise_exception=True)
-        period = analytics.report_period(serializer.validated_data)
-        User.objects.select_for_update().get(pk=request.user.pk)
+        values = validated_input(BreakdownInputSerializer, request.query_params)
+        period = analytics.report_period(values)
+        lock_user(request.user)
         paginator = PageNumberPagination()
         rows = paginator.paginate_queryset(
             analytics.breakdown(request.user, section, period), request

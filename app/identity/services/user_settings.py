@@ -1,6 +1,9 @@
 from django.db import transaction
+from rest_framework.exceptions import ValidationError
 
+from app.finance.models import Account
 from app.identity.models import User, UserSettings
+from app.identity.services.locks import lock_user
 
 
 def read_user_settings(user: User) -> dict:
@@ -16,13 +19,9 @@ def read_user_settings(user: User) -> dict:
 @transaction.atomic
 def save_user_settings(user: User, values: dict) -> dict:
     # Serialize settings writes with the existing per-user lock used by security changes.
-    locked_user = User.objects.select_for_update().get(pk=user.pk)
+    locked_user = lock_user(user)
     preferences, _ = UserSettings.objects.get_or_create(user=locked_user)
     if "default_account" in values:
-        from rest_framework.exceptions import ValidationError
-
-        from app.finance.models import Account
-
         account_id = values["default_account"]
         if (
             account_id is not None

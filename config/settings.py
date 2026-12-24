@@ -46,11 +46,11 @@ CSRF_TRUSTED_ORIGINS = [
 render_https_proxy = os.environ.get("PENNY_TRUST_RENDER_PROXY") == "1" and os.environ.get(
     "RENDER_EXTERNAL_HOSTNAME"
 )
-northflank_https_proxy = os.environ.get("PENNY_TRUST_NORTHFLANK_PROXY") == "1" and os.environ.get(
-    "NF_HOSTS"
-)
-if render_https_proxy or northflank_https_proxy:
+if render_https_proxy:
     SECURE_PROXY_SSL_HEADER = ("HTTP_X_FORWARDED_PROTO", "https")
+# Behind Render every connection comes from a proxy, so address limits would be shared by all
+# visitors. Its Cloudflare edge sets this header; X-Forwarded-For can be forged by visitors.
+CLIENT_ADDRESS_HEADER = "HTTP_CF_CONNECTING_IP" if render_https_proxy else None
 INSTALLED_APPS = [
     "django.contrib.auth",
     "django.contrib.contenttypes",
@@ -62,6 +62,8 @@ INSTALLED_APPS = [
 MIDDLEWARE = [
     "django.middleware.security.SecurityMiddleware",
     "django.contrib.sessions.middleware.SessionMiddleware",
+    # Error messages follow the Accept-Language header that the page sends.
+    "django.middleware.locale.LocaleMiddleware",
     "django.middleware.common.CommonMiddleware",
     "django.middleware.csrf.CsrfViewMiddleware",
     "django.contrib.auth.middleware.AuthenticationMiddleware",
@@ -79,12 +81,19 @@ DATABASES = {
         "HOST": os.environ.get("PENNY_DB_HOST", "127.0.0.1"),
         "PORT": os.environ.get("PENNY_DB_PORT", "5432"),
         "CONN_MAX_AGE": 0,
-        "OPTIONS": {"sslmode": os.environ.get("PENNY_DB_SSLMODE", "prefer")},
+        "OPTIONS": {
+            "sslmode": os.environ.get("PENNY_DB_SSLMODE", "prefer"),
+            # The default wait is over two minutes, and two waiting requests fill the server.
+            "connect_timeout": 10,
+        },
     }
 }
 AUTH_USER_MODEL = "identity.User"
 AUTH_PASSWORD_VALIDATORS = [
-    {"NAME": "django.contrib.auth.password_validation.UserAttributeSimilarityValidator"},
+    {
+        "NAME": "app.identity.password_rules.PersonalDetailsValidator",
+        "OPTIONS": {"user_attributes": ["display_name", "email"]},
+    },
     {
         "NAME": "django.contrib.auth.password_validation.MinimumLengthValidator",
         "OPTIONS": {"min_length": 12},
@@ -102,6 +111,7 @@ REST_FRAMEWORK = {
     "EXCEPTION_HANDLER": "app.identity.errors.exception_handler",
 }
 LANGUAGE_CODE = "en"
+LANGUAGES = [("en", "English"), ("ar", "Arabic")]
 TIME_ZONE = "UTC"
 USE_I18N = True
 USE_TZ = True
@@ -114,6 +124,8 @@ CSRF_COOKIE_SECURE = not LOCAL_HTTP
 CSRF_COOKIE_HTTPONLY = True
 CSRF_FAILURE_VIEW = "app.identity.api.views.csrf_failure"
 SECURE_SSL_REDIRECT = not LOCAL_HTTP
+# Hosting counts a redirect as healthy, so the health check must answer over plain HTTP too.
+SECURE_REDIRECT_EXEMPT = [r"^api/v1/ready/$"]
 SECURE_CONTENT_TYPE_NOSNIFF = True
 SECURE_REFERRER_POLICY = "same-origin"
 X_FRAME_OPTIONS = "DENY"
@@ -125,6 +137,22 @@ DATA_UPLOAD_MAX_MEMORY_SIZE = 64 * 1024
 # No shared data cache; each app/page load reads the API and authoritative database.
 CACHES = {"default": {"BACKEND": "django.core.cache.backends.dummy.DummyCache"}}
 SESSION_ENGINE = "django.contrib.sessions.backends.db"
+# Django writes no server errors when DEBUG is off, which leaves nothing to look at when hosted.
+LOGGING = {
+    "version": 1,
+    "disable_existing_loggers": False,
+    "formatters": {
+        "error_log": {
+            "()": "config.error_log.ErrorLogFormatter",
+            "format": "{levelname} {name}: {message}",
+            "style": "{",
+        }
+    },
+    "handlers": {"error_log": {"class": "logging.StreamHandler", "formatter": "error_log"}},
+    "root": {"handlers": ["error_log"], "level": "WARNING"},
+    # Below ERROR, Django reports every refused request, such as a wrong password.
+    "loggers": {"django": {"level": "ERROR"}},
+}
 EMAIL_TRANSPORT = os.environ.get("PENNY_EMAIL_TRANSPORT", "smtp")
 if EMAIL_TRANSPORT == "brevo_api":
     EMAIL_BACKEND = "config.brevo_email.BrevoEmailBackend"

@@ -98,7 +98,7 @@ class LoginTests(TestCase):
             HTTP_X_CSRFTOKEN=self.token,
         )
         self.assertEqual(registration.status_code, 202)
-        code = re.search(r"[0-9]{6}", mail.outbox[-1].body).group()
+        code = re.search(r"(?m)^[0-9]{6}$", mail.outbox[-1].body).group()
         verified = self.client.post(
             "/api/v1/auth/verify-email/", {"code": code}, format="json", HTTP_X_CSRFTOKEN=self.token
         )

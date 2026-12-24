@@ -1,4 +1,4 @@
-"""Send Penny's plain-text account emails through Brevo's HTTPS API."""
+"""Send Penny's account emails through Brevo's HTTPS API."""
 
 import json
 from urllib import error, request
@@ -21,6 +21,9 @@ class BrevoEmailBackend(BaseEmailBackend):
                 "subject": message.subject,
                 "textContent": message.body,
             }
+            for content, content_type in getattr(message, "alternatives", []):
+                if content_type == "text/html":
+                    payload["htmlContent"] = content
             call = request.Request(
                 BREVO_EMAIL_URL,
                 data=json.dumps(payload).encode("utf-8"),

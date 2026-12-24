@@ -7,7 +7,7 @@ from django.db import connection
 from django.test import TransactionTestCase
 
 import app.finance.tests.test_ledger_concurrency as ledger_tests
-from app.finance.models import Debt, MoneyTransaction
+from app.finance.models import Debt, MoneyTransaction, OpeningBalance
 from app.finance.services.accounts import accounts_for, archive_account
 from app.finance.services.debts import (
     debts_for,
@@ -34,6 +34,7 @@ class DebtConcurrencyTests(TransactionTestCase):
             "currency": "IQD",
             "amount": Decimal("100.00"),
             "date": date(2020, 1, 1),
+            "due_date": None,
             "note": "",
             "timezone": "UTC",
             "request_id": uuid4(),
@@ -159,12 +160,13 @@ class DebtConcurrencyTests(TransactionTestCase):
         self.assertEqual(MoneyTransaction.objects.get().version, 2)
 
     def test_account_archive_and_repayment_serialize(self) -> None:
+        OpeningBalance.objects.filter(account=self.account).update(iqd=0)
         debt, _ = save_debt(self.user, self.debt_values)
         results = self.simultaneously(
             lambda: archive_account(self.user, self.account.pk, True),
             lambda: save_repayment(self.user, debt.pk, self.payment_values),
         )
-        self.assertTrue(results[0])
+        self.assertEqual(sorted(results), [False, True])
         account = accounts_for(self.user).get()
-        self.assertTrue(account.archived)
-        self.assertEqual(account.balance_iqd, Decimal("160") if results[1] else Decimal("100"))
+        self.assertEqual(account.archived, results[0])
+        self.assertEqual(account.balance_iqd, Decimal("60") if results[1] else Decimal("0"))

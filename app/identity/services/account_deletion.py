@@ -1,14 +1,10 @@
 """Email-confirmed, atomic removal of one user's Penny account and data."""
 
 import secrets
-import uuid
 
-from django.conf import settings
-from django.contrib.auth.hashers import check_password, make_password
+from django.contrib.auth.hashers import check_password
 from django.contrib.sessions.models import Session
-from django.core.mail import send_mail
 from django.db import transaction
-from django.utils import timezone
 from rest_framework.exceptions import ValidationError
 
 from app.finance.models import (
@@ -27,42 +23,47 @@ from app.identity.models import (
     User,
     UserSettings,
 )
-from app.identity.services.email_codes import consume_email_code
-from app.identity.services.registration import (
-    CODE_LIFETIME,
+from app.identity.services.email_codes import (
     INVALID_CODE_MESSAGE,
-    MAX_CODE_ATTEMPTS,
-    enforce_request_limit,
+    accepts_email_code,
+    activate_email_code,
+    consume_email_code,
+    record_wrong_code,
+    restart_challenge,
+    send_code_email,
 )
+from app.identity.services.locks import lock_user
+from app.identity.services.profile import confirm_current_password
+from app.identity.services.registration import enforce_request_limit
+from app.identity.services.two_factor import enforce_factor_limits, require_factor_if_enabled
 
 REQUEST_MESSAGE = "A confirmation code has been sent to your email address."
 
 
-def request_account_deletion(user: User, remote_address: str) -> None:
+def request_account_deletion(
+    user: User, current_password: str, otp: str, recovery: bool, remote_address: str
+) -> None:
+    """Email the deletion code, but only to someone who can prove they own the account."""
+    enforce_factor_limits(user.pk, remote_address)
+    confirm_current_password(user, current_password)
+    with transaction.atomic():
+        require_factor_if_enabled(lock_user(user), otp, recovery)
     enforce_request_limit(f"delete:ip:{remote_address}", 20)
     enforce_request_limit(f"delete:user:{user.pk}", 3)
     code = f"{secrets.randbelow(1_000_000):06d}"
-    generation = uuid.uuid4()
     with transaction.atomic():
-        current = User.objects.select_for_update().get(pk=user.pk)
+        current = lock_user(user)
         challenge, _ = AccountDeletionChallenge.objects.get_or_create(user=current)
-        challenge.generation = generation
-        challenge.code_hash = ""
-        challenge.expires_at = None
-        challenge.failed_attempts = 0
-        challenge.save()
+        generation = restart_challenge(challenge)
 
     if current.language == "ar":
         subject = "تأكيد حذف حساب Penny"
-        body = f"رمز تأكيد حذف حساب Penny هو: {code}\nينتهي خلال 10 دقائق. لا تشاركه مع أحد."
+        intro = "رمز تأكيد حذف حساب Penny هو:"
     else:
         subject = "Confirm your Penny account deletion"
-        body = (
-            f"Your Penny account deletion code is: {code}\n"
-            "It expires in 10 minutes. Do not share it with anyone."
-        )
+        intro = "Your Penny account deletion code is:"
     try:
-        if send_mail(subject, body, settings.DEFAULT_FROM_EMAIL, [current.email]) != 1:
+        if not send_code_email(current.email, current.language, subject, intro, code):
             raise ServiceUnavailable()
     except Exception:
         raise ServiceUnavailable() from None
@@ -72,25 +73,17 @@ def request_account_deletion(user: User, remote_address: str) -> None:
             AccountDeletionChallenge.objects.select_for_update().filter(user=current).first()
         )
         if challenge is not None and challenge.generation == generation:
-            challenge.code_hash = make_password(code)
-            challenge.expires_at = timezone.now() + CODE_LIFETIME
-            challenge.save(update_fields=["code_hash", "expires_at"])
+            activate_email_code(challenge, code)
 
 
 def confirm_account_deletion(user: User, code: str) -> None:
     deleted = False
     with transaction.atomic():
-        current = User.objects.select_for_update().get(pk=user.pk)
+        current = lock_user(user)
         challenge = (
             AccountDeletionChallenge.objects.select_for_update().filter(user=current).first()
         )
-        if (
-            challenge is not None
-            and challenge.code_hash
-            and challenge.expires_at is not None
-            and challenge.expires_at > timezone.now()
-            and challenge.failed_attempts < MAX_CODE_ATTEMPTS
-        ):
+        if challenge is not None and accepts_email_code(challenge):
             if check_password(code, challenge.code_hash):
                 consume_email_code(challenge)
                 # Protected finance references require this order. Every queryset is
@@ -112,10 +105,7 @@ def confirm_account_deletion(user: User, code: str) -> None:
                 current.delete()
                 deleted = True
             else:
-                challenge.failed_attempts += 1
-                if challenge.failed_attempts >= MAX_CODE_ATTEMPTS:
-                    consume_email_code(challenge)
-                challenge.save(update_fields=["failed_attempts"])
+                record_wrong_code(challenge)
     # Commit failed-attempt state before returning the validation error.
     if not deleted:
         raise ValidationError({"code": INVALID_CODE_MESSAGE})

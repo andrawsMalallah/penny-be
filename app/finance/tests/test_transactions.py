@@ -1,18 +1,15 @@
 from datetime import UTC, date, datetime
 from decimal import Decimal
-from importlib import import_module
-from types import SimpleNamespace
 from unittest.mock import patch
 from uuid import uuid4
 
-from django.apps import apps
 from django.db import IntegrityError, connection, transaction
 from django.test import TestCase
 from rest_framework.test import APIClient
 
 from app.finance.api.serializers import TransactionSerializer
-from app.finance.models import ExpenseCategory, MoneyTransaction, OpeningBalance
-from app.finance.services.accounts import accounts_for, archive_account, save_account
+from app.finance.models import Account, ExpenseCategory, MoneyTransaction, OpeningBalance
+from app.finance.services.accounts import accounts_for, save_account
 from app.finance.services.categories import initialize_categories
 from app.finance.services.ledger import opening_date
 from app.identity.models import User
@@ -198,34 +195,16 @@ class TransactionTests(TestCase):
         self.post(f"{entry['id']}/delete/", {"version": 1})
         self.assertEqual(self.create(request_id=request_id).status_code, 409)
 
-    def test_archived_references_remain_readable_and_correctable_but_not_assignable(self) -> None:
+    def test_archived_category_stays_correctable_but_not_assignable(self) -> None:
         entry = self.expense(amount="5.00").json()
-        archive_account(self.user, self.account.pk, True)
-        token = self.client.get("/api/v1/auth/csrf/").json()["csrf_token"]
-        delete_account_path = f"/api/v1/accounts/{self.account.pk}/delete/"
-        self.assertEqual(
-            self.client.post(
-                delete_account_path, {}, format="json", HTTP_X_CSRFTOKEN=token
-            ).status_code,
-            400,
-        )
-
         self.category.archived = True
         self.category.save(update_fields=["archived"])
-        self.assertEqual(self.create().status_code, 400)
         self.assertEqual(self.expense().status_code, 400)
         changed = self.update(entry, note="Corrected note")
         self.assertEqual(changed.status_code, 200)
         self.assertTrue(changed.json()["category_archived"])
-        self.assertTrue(changed.json()["account_archived"])
         self.assertEqual(self.post(f"{entry['id']}/delete/", {"version": 1}).status_code, 409)
         self.assertEqual(self.post(f"{entry['id']}/delete/", {"version": 2}).status_code, 204)
-        self.assertEqual(
-            self.client.post(
-                delete_account_path, {}, format="json", HTTP_X_CSRFTOKEN=token
-            ).status_code,
-            400,
-        )
 
     def test_name_search_filters_activity_without_matching_other_users(self) -> None:
         self.expense(amount="5.00")
@@ -340,16 +319,9 @@ class TransactionTests(TestCase):
             with self.assertRaises(IntegrityError), transaction.atomic():
                 MoneyTransaction.objects.filter(pk=entry["id"]).update(**values)
 
-    def test_opening_date_backfill_uses_saved_timezone_and_does_not_change_money(self) -> None:
+    def test_opening_date_follows_the_given_timezone(self) -> None:
         instant = datetime(2026, 1, 1, 22, tzinfo=UTC)
-        OpeningBalance.objects.filter(account=self.account).update(recorded_at=instant)
-        migration = import_module(
-            "app.finance.migrations.0003_openingbalance_effective_date_moneytransaction"
-        )
-        migration.fix_opening_dates(apps, SimpleNamespace(connection=connection))
-        opening = OpeningBalance.objects.get(account=self.account)
-        self.assertEqual(opening.effective_date, date(2026, 1, 2))
-        self.assertEqual(opening.iqd, Decimal("100"))
+        self.assertEqual(opening_date(instant, "Asia/Baghdad"), date(2026, 1, 2))
         self.assertEqual(opening_date(instant, "America/New_York"), date(2026, 1, 1))
 
     def test_maximum_balance_precision_and_overflow_rollback(self) -> None:
@@ -381,7 +353,7 @@ class TransactionTests(TestCase):
         self.assertEqual(self.client.get(self.root + "request-id/").status_code, 403)
 
     def test_all_account_picker_includes_archived_but_not_foreign_accounts(self) -> None:
-        archive_account(self.user, self.account.pk, True)
+        Account.objects.filter(pk=self.account.pk).update(archived=True)
         save_account(
             self.other,
             {

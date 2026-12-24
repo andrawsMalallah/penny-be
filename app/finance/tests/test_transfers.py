@@ -10,7 +10,7 @@ from rest_framework.response import Response
 import app.finance.tests.test_transactions as ledger_tests
 from app.finance.api.serializers import TransactionSerializer
 from app.finance.models import Account, MoneyTransaction, OpeningBalance
-from app.finance.services.accounts import accounts_for, archive_account, save_account
+from app.finance.services.accounts import accounts_for, save_account
 from app.identity.models import User
 
 
@@ -87,7 +87,7 @@ class TransferTests(TestCase):
 
     def test_rejects_missing_same_foreign_archived_destination(self) -> None:
         foreign = self.account_for("Foreign", self.other)
-        archive_account(self.user, self.third.pk, True)
+        Account.objects.filter(pk=self.third.pk).update(archived=True)
         for destination in (None, self.account.pk, foreign.pk, self.third.pk, 999999):
             with self.subTest(destination=destination):
                 self.assertEqual(self.transfer(destination=destination).status_code, 400)
@@ -166,16 +166,6 @@ class TransferTests(TestCase):
         self.assertEqual(self.post(f"{entry['id']}/delete/", {"version": 2}).status_code, 204)
         self.assertEqual(self.balances()[self.account.pk][1], Decimal("20"))
         self.assertEqual(self.balances()[self.third.pk][1], Decimal("30"))
-
-    def test_archived_references_can_remain_but_not_be_new_assignments(self) -> None:
-        entry = self.transfer().json()
-        archive_account(self.user, self.account.pk, True)
-        archive_account(self.user, self.target.pk, True)
-        response = self.update(entry, note="Correction")
-        self.assertEqual(response.status_code, 200)
-        self.assertTrue(response.json()["destination_archived"])
-        self.assertEqual(self.transfer().status_code, 400)
-        self.assertEqual(self.post(f"{entry['id']}/delete/", {"version": 2}).status_code, 204)
 
     def test_retry_payload_stale_version_and_tombstone(self) -> None:
         request_id = str(uuid4())

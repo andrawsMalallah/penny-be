@@ -13,6 +13,14 @@ class DeploymentEndpointTests(TestCase):
         self.assertEqual(response.status_code, 200)
         self.assertIn("max-age=31536000", response["Strict-Transport-Security"])
 
+    @override_settings(SECURE_SSL_REDIRECT=True)
+    def test_plain_http_readiness_reports_the_database_instead_of_redirecting(self) -> None:
+        # Render counts a redirect as healthy, which would hide a database that is down.
+        self.assertEqual(self.client.get("/api/v1/ready/").status_code, 200)
+        with patch("config.health.connection.cursor", side_effect=RuntimeError):
+            self.assertEqual(self.client.get("/api/v1/ready/").status_code, 503)
+        self.assertEqual(self.client.get("/api/v1/auth/session/").status_code, 301)
+
     def test_readiness_checks_database_without_creating_finance_or_session_records(self) -> None:
         response = self.client.get("/api/v1/ready/")
         self.assertEqual(response.status_code, 200)

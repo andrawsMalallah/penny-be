@@ -151,13 +151,18 @@ class DebtOrigin(models.TextChoices):
 class DebtPerson(models.Model):
     user = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.CASCADE)
     name = models.CharField(max_length=100)
+    # Kept after deletion while a settled or undoable debt still needs the name.
+    deleted_at = models.DateTimeField(null=True)
 
     class Meta:
         ordering = ["name", "id"]
         constraints = [
             models.UniqueConstraint(Lower("name"), "user", name="unique_debt_person_name")
         ]
-        indexes = [models.Index(fields=["user", "name", "id"])]
+        indexes = [
+            models.Index(fields=["user", "name", "id"]),
+            models.Index(fields=["user", "deleted_at", "name"]),
+        ]
 
 
 class Debt(models.Model):
@@ -169,6 +174,8 @@ class Debt(models.Model):
     currency = models.CharField(max_length=3, choices=Currency.choices)
     amount = models.DecimalField(max_digits=18, decimal_places=2)
     date = models.DateField()
+    # When the money should be repaid; many debts have no agreed day.
+    due_date = models.DateField(null=True)
     note = models.CharField(max_length=500, blank=True)
     version = models.PositiveIntegerField(default=1)
     request_id = models.UUIDField()
@@ -182,6 +189,7 @@ class Debt(models.Model):
         indexes = [
             models.Index(fields=["user", "deleted_at", "person", "date"]),
             models.Index(fields=["user", "direction", "currency", "date"]),
+            models.Index(fields=["user", "due_date"]),
         ]
         constraints = [
             models.UniqueConstraint(fields=["user", "request_id"], name="unique_debt_request"),

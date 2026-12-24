@@ -1,18 +1,19 @@
-import uuid
-
 import django.db.models.deletion
 from django.conf import settings
 from django.db import migrations, models
 
 
 class Migration(migrations.Migration):
+    initial = True
+
     dependencies = [
-        ("identity", "0006_usersettings_default_account"),
+        ("finance", "0003_opening_balance"),
+        ("identity", "0001_user"),
     ]
 
     operations = [
         migrations.CreateModel(
-            name="AccountDeletionChallenge",
+            name="CategorySetup",
             fields=[
                 (
                     "id",
@@ -20,16 +21,13 @@ class Migration(migrations.Migration):
                         auto_created=True, primary_key=True, serialize=False, verbose_name="ID"
                     ),
                 ),
-                ("generation", models.UUIDField(default=uuid.uuid4)),
-                ("code_hash", models.CharField(blank=True, max_length=128)),
-                ("expires_at", models.DateTimeField(db_index=True, null=True)),
-                ("failed_attempts", models.PositiveSmallIntegerField(default=0)),
                 (
                     "user",
                     models.OneToOneField(
                         on_delete=django.db.models.deletion.CASCADE, to=settings.AUTH_USER_MODEL
                     ),
                 ),
+                ("initialized_at", models.DateTimeField(auto_now_add=True)),
             ],
         ),
     ]

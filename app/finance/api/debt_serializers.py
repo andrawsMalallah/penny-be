@@ -2,24 +2,23 @@ from decimal import Decimal
 
 from rest_framework import serializers
 
-from app.finance.api.serializers import MoneyField, StrictSerializer, valid_timezone
+from app.api_helpers import RecordNameField, SearchField, TimezoneField
+from app.finance.api.serializers import MoneyField, StrictSerializer
 from app.finance.models import Currency, Debt, DebtDirection, DebtOrigin, DebtPerson
 
 
 class DebtInputSerializer(StrictSerializer):
     person = serializers.IntegerField(min_value=1, allow_null=True, default=None)
-    person_name = serializers.CharField(max_length=100, allow_blank=True, default="")
+    person_name = RecordNameField(allow_blank=True, default="")
     direction = serializers.ChoiceField(choices=DebtDirection.choices)
     origin = serializers.ChoiceField(choices=DebtOrigin.choices)
     account = serializers.IntegerField(min_value=1, allow_null=True, default=None)
     currency = serializers.ChoiceField(choices=Currency.choices)
     amount = MoneyField()
     date = serializers.DateField(input_formats=["%Y-%m-%d"])
+    due_date = serializers.DateField(input_formats=["%Y-%m-%d"], allow_null=True, default=None)
     note = serializers.CharField(max_length=500, allow_blank=True, default="")
-    timezone = serializers.CharField(max_length=100)
-
-    def validate_timezone(self, value: str) -> str:
-        return valid_timezone(value)
+    timezone = TimezoneField()
 
     def validate(self, attrs: dict) -> dict:
         if (attrs["person"] is None) == (not attrs["person_name"]):
@@ -29,6 +28,10 @@ class DebtInputSerializer(StrictSerializer):
         if (attrs["origin"] == DebtOrigin.MOVEMENT) != (attrs["account"] is not None):
             raise serializers.ValidationError(
                 {"account": ["Only new lending/borrowing needs an account."]}
+            )
+        if attrs["due_date"] is not None and attrs["due_date"] < attrs["date"]:
+            raise serializers.ValidationError(
+                {"due_date": ["The due date cannot be before the start date."]}
             )
         return attrs
 
@@ -46,10 +49,7 @@ class RepaymentInputSerializer(StrictSerializer):
     amount = MoneyField()
     date = serializers.DateField(input_formats=["%Y-%m-%d"])
     note = serializers.CharField(max_length=500, allow_blank=True, default="")
-    timezone = serializers.CharField(max_length=100)
-
-    def validate_timezone(self, value: str) -> str:
-        return valid_timezone(value)
+    timezone = TimezoneField()
 
     def validate_amount(self, value: Decimal) -> Decimal:
         if value <= 0:
@@ -68,28 +68,27 @@ class RepaymentUpdateSerializer(RepaymentInputSerializer):
 class DebtFilterSerializer(StrictSerializer):
     page = serializers.IntegerField(min_value=1, required=False)
     person = serializers.IntegerField(min_value=1, required=False)
-    person_search = serializers.CharField(
-        max_length=100, required=False, allow_blank=True, trim_whitespace=True
-    )
+    person_search = SearchField()
     direction = serializers.ChoiceField(choices=DebtDirection.choices, required=False)
     currency = serializers.ChoiceField(choices=Currency.choices, required=False)
     status = serializers.ChoiceField(choices=["open", "settled", "all"], default="open")
+    due_by = serializers.DateField(input_formats=["%Y-%m-%d"], required=False)
 
 
 class DebtPersonFilterSerializer(StrictSerializer):
     page = serializers.IntegerField(min_value=1, required=False)
     archived = serializers.ChoiceField(choices=["false", "all"], required=False)
-    search = serializers.CharField(
-        max_length=100, required=False, allow_blank=True, trim_whitespace=True
-    )
+    search = SearchField()
 
 
 class DebtPersonSerializer(serializers.ModelSerializer):
     archived = serializers.BooleanField(default=False, read_only=True)
+    debt_count = serializers.IntegerField(read_only=True)
+    has_unsettled_debt = serializers.BooleanField(read_only=True)
 
     class Meta:
         model = DebtPerson
-        fields = ["id", "name", "archived"]
+        fields = ["id", "name", "archived", "debt_count", "has_unsettled_debt"]
         read_only_fields = fields
 
 
@@ -117,6 +116,7 @@ class DebtSerializer(serializers.ModelSerializer):
             "currency",
             "amount",
             "date",
+            "due_date",
             "note",
             "version",
             "repaid",

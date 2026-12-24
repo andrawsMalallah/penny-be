@@ -21,6 +21,7 @@ from rest_framework.exceptions import APIException, ValidationError
 
 from app.identity.errors import InvalidCredentials
 from app.identity.models import TwoFactorLogin, TwoFactorSettings, User
+from app.identity.services.locks import lock_user
 from app.identity.services.registration import enforce_request_limit
 from app.identity.services.sessions import revoke_user_sessions, start_user_session
 
@@ -76,7 +77,7 @@ def lock_settings(user: User) -> TwoFactorSettings:
 
 
 def current_user(user: User) -> User:
-    current = User.objects.select_for_update().get(pk=user.pk)
+    current = lock_user(user)
     if not current.is_active or not current.email_verified:
         raise InvalidCredentials()
     return current
@@ -147,6 +148,15 @@ def consume_factor(record: TwoFactorSettings, code: str, recovery: bool) -> bool
     record.last_timecode = timecode
     record.save(update_fields=["last_timecode"])
     return True
+
+
+def require_factor_if_enabled(user: User, code: str, recovery: bool) -> None:
+    """Ask for the second factor too, once the caller has locked the user and the password."""
+    record = TwoFactorSettings.objects.filter(user=user, enabled=True).first()
+    if record is None:
+        return
+    if not code or not consume_factor(record, code, recovery):
+        raise invalid_factor()
 
 
 def matching_timecode(secret: str, code: str) -> int | None:

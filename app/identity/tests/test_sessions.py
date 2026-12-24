@@ -1,15 +1,19 @@
 from datetime import timedelta
+from unittest.mock import patch
 
 from django.conf import settings
 from django.contrib.auth import HASH_SESSION_KEY
+from django.contrib.sessions.backends.db import SessionStore
 from django.contrib.sessions.models import Session
-from django.test import SimpleTestCase, TestCase
+from django.http import HttpResponse
+from django.test import RequestFactory, SimpleTestCase, TestCase
 from django.utils import timezone
 from rest_framework.test import APIClient
 
 from app.identity.models import SignedInSession, User
 from app.identity.services.sessions import (
     GENERATION_KEY,
+    SessionActivityMiddleware,
     device_details,
     revoke_user_sessions,
     start_user_session,
@@ -139,6 +143,26 @@ class SessionTests(TestCase):
         self.assertEqual(self.post(self.client, "logout", {}).status_code, 204)
         self.assertFalse(SignedInSession.objects.filter(pk=key).exists())
 
+    def test_request_in_flight_during_sign_out_is_treated_as_signed_out(self) -> None:
+        key = self.client.session.session_key
+
+        def sign_out_first(agent: str) -> tuple[str, str]:
+            Session.objects.filter(session_key=key).delete()
+            return device_details(agent)
+
+        with patch("app.identity.services.sessions.device_details", side_effect=sign_out_first):
+            response = self.client.get("/api/v1/auth/me/")
+        self.assertEqual(response.status_code, 403)
+        self.assertFalse(SignedInSession.objects.filter(pk=key).exists())
+
+    def test_request_in_flight_during_account_deletion_is_treated_as_signed_out(self) -> None:
+        request = RequestFactory().get("/")
+        request.session = SessionStore()
+        request.user = User.objects.get(pk=self.user.pk)
+        User.objects.filter(pk=self.user.pk).delete()
+        SessionActivityMiddleware(lambda _request: HttpResponse())(request)
+        self.assertFalse(request.user.is_authenticated)
+
     def test_legacy_session_is_enrolled_with_unknown_sign_in_time(self) -> None:
         legacy = APIClient()
         legacy.force_login(self.user)
@@ -174,9 +198,6 @@ class SessionTests(TestCase):
         self.assertEqual(len(self.client.get("/api/v1/auth/sessions/?page=4").json()["results"]), 3)
 
     def test_login_rechecks_a_password_reset_that_completed_during_authentication(self) -> None:
-        from django.contrib.sessions.backends.db import SessionStore
-        from django.test import RequestFactory
-
         request = RequestFactory().post("/")
         request.session = SessionStore()
         User.objects.filter(pk=self.user.pk).update(password="changed-password-hash")

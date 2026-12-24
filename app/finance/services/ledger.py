@@ -11,8 +11,13 @@ from rest_framework.exceptions import APIException, ValidationError
 from app.finance.models import Account, ExpenseCategory, MoneyTransaction, TransactionKind
 from app.finance.services.exchanges import MAX_MONEY, exchange_amount, received_currency
 from app.identity.models import User, UserSettings
+from app.identity.services.locks import lock_user
 
 MAX_BALANCE = MAX_MONEY
+ARCHIVED_ACCOUNT_MESSAGE = "This account is archived. Restore it before changing its records."
+BEFORE_OPENING_MESSAGE = (
+    "This record is from before the account's opening date. Move the opening date back first."
+)
 
 
 class LedgerConflict(APIException):
@@ -51,6 +56,10 @@ def transactions_for(user: User, filters: dict | None = None) -> QuerySet[MoneyT
 
 def opening_date(recorded_at: datetime, zone: str) -> date:
     return timezone.localdate(recorded_at, ZoneInfo(zone))
+
+
+def today_in(zone: str) -> date:
+    return timezone.localdate(timezone.now(), ZoneInfo(zone))
 
 
 def check_history(user: User, account_id: int, currency: str) -> None:
@@ -134,11 +143,111 @@ def affected_accounts(entry: MoneyTransaction) -> set[tuple[int, str]]:
     return affected
 
 
+def check_histories(user: User, affected: set[tuple[int, str]]) -> None:
+    for account_id, currency in affected:
+        check_history(user, account_id, currency)
+
+
+def refuse_archived(*accounts: Account | None) -> None:
+    """An archived account's money is settled: no edit, delete or undo may move it."""
+    if any(account is not None and account.archived for account in accounts):
+        raise ValidationError({"account": [ARCHIVED_ACCOUNT_MESSAGE]})
+
+
+def tombstone(user: User, entry: MoneyTransaction) -> None:
+    """Remove money but keep its row, so a retried create can never bring it back."""
+    refuse_archived(entry.account, entry.destination)
+    entry.deleted_at = timezone.now()
+    entry.version += 1
+    entry.save(update_fields=["deleted_at", "version", "updated_at"])
+    check_histories(user, affected_accounts(entry))
+
+
+def bring_back(user: User, entry: MoneyTransaction) -> None:
+    """Undo a deletion under the same balance rules as recording the money again."""
+    refuse_archived(entry.account, entry.destination)
+    accounts = [account for account in (entry.account, entry.destination) if account is not None]
+    # The opening date may have been corrected while this entry was deleted.
+    if any(entry.date < account.opening.effective_date for account in accounts):
+        raise ValidationError({"date": [BEFORE_OPENING_MESSAGE]})
+    entry.deleted_at = None
+    entry.version += 1
+    entry.save(update_fields=["deleted_at", "version", "updated_at"])
+    check_histories(user, affected_accounts(entry))
+
+
+def editable_transaction(user: User, entry_id: int, version: int) -> MoneyTransaction:
+    entry = get_object_or_404(transactions_for(user), pk=entry_id)
+    if entry.debt_id is not None:
+        raise ValidationError({"kind": ["Manage debt movements in Debts."]})
+    if entry.version != version:
+        raise LedgerConflict()
+    refuse_archived(entry.account, entry.destination)
+    return entry
+
+
+def owned_account(user: User, account_id: int | None) -> Account | None:
+    return Account.objects.filter(user=user, pk=account_id).select_related("opening").first()
+
+
+def chosen_account(user: User, values: dict) -> Account:
+    account = owned_account(user, values["account"])
+    if account is None:
+        raise ValidationError({"account": ["Choose one of your accounts."]})
+    if account.archived:
+        raise ValidationError({"account": ["Choose an active account."]})
+    if values["date"] < account.opening.effective_date:
+        raise ValidationError({"date": ["Choose a date on or after the account's opening date."]})
+    return account
+
+
+def chosen_destination(user: User, values: dict, account: Account) -> Account | None:
+    if values["kind"] != TransactionKind.TRANSFER:
+        return None
+    destination = owned_account(user, values.get("destination"))
+    if destination is None or destination.archived:
+        raise ValidationError({"destination": ["Choose an active destination account."]})
+    if destination.pk == account.pk:
+        raise ValidationError({"destination": ["Choose a different account."]})
+    if values["date"] < destination.opening.effective_date:
+        raise ValidationError({"date": ["Choose a date on or after both accounts' opening dates."]})
+    return destination
+
+
+def chosen_category(user: User, values: dict, entry: MoneyTransaction) -> ExpenseCategory | None:
+    if values["kind"] != TransactionKind.EXPENSE:
+        return None
+    category = ExpenseCategory.objects.filter(user=user, pk=values["category"]).first()
+    # Categories hold no money, so a correction may keep the archived one it already uses.
+    if category is None or (category.archived and entry.category_id != category.pk):
+        raise ValidationError({"category": ["Choose an active expense category."]})
+    return category
+
+
+def exchange_terms(
+    user: User, values: dict, entry: MoneyTransaction
+) -> tuple[Decimal | None, Decimal | None]:
+    """Return the rate and received amount, or neither for other kinds of transaction."""
+    if values["kind"] != TransactionKind.EXCHANGE:
+        return None, None
+    # An existing exchange keeps its historical rate even after Settings is cleared.
+    if (
+        entry.kind != TransactionKind.EXCHANGE
+        and not UserSettings.objects.filter(user=user, exchange_rate__isnull=False).exists()
+    ):
+        raise ValidationError({"exchange_rate": ["Save an exchange rate in Settings first."]})
+    rate = values["exchange_rate"]
+    received = exchange_amount(values["amount"], values["currency"], rate)
+    if received != values["received_amount"]:
+        raise ValidationError({"received_amount": ["Review the recalculated exchange amount."]})
+    return rate, received
+
+
 @transaction.atomic
 def save_transaction(
     user: User, values: dict, entry_id: int | None = None
 ) -> tuple[MoneyTransaction, bool]:
-    User.objects.select_for_update().get(pk=user.pk)
+    lock_user(user)
     if values["kind"] in {TransactionKind.DEBT_IN, TransactionKind.DEBT_OUT}:
         raise ValidationError({"kind": ["Manage debt movements in Debts."]})
     if entry_id is None:
@@ -156,89 +265,49 @@ def save_transaction(
         )
         affected = set()
     else:
-        entry = get_object_or_404(transactions_for(user), pk=entry_id)
-        if entry.debt_id is not None:
-            raise ValidationError({"kind": ["Manage debt movements in Debts."]})
-        if entry.version != values["version"]:
-            raise LedgerConflict()
+        entry = editable_transaction(user, entry_id, values["version"])
         affected = affected_accounts(entry)
 
-    account = (
-        Account.objects.filter(user=user, pk=values["account"]).select_related("opening").first()
-    )
-    if account is None:
-        raise ValidationError({"account": ["Choose one of your accounts."]})
-    # Existing archived references may remain on a correction; new assignments must be active.
-    if account.archived and (entry_id is None or entry.account_id != account.pk):
-        raise ValidationError({"account": ["Choose an active account."]})
-    if values["date"] < account.opening.effective_date:
-        raise ValidationError({"date": ["Choose a date on or after the account's opening date."]})
-    if values["date"] > timezone.localdate(timezone.now(), ZoneInfo(values["timezone"])):
+    # Validate every choice before changing the entry, because the rules compare with it.
+    account = chosen_account(user, values)
+    if values["date"] > today_in(values["timezone"]):
         raise ValidationError({"date": ["Future transaction dates are not allowed."]})
-    rate = None
-    received = None
-    if values["kind"] == TransactionKind.EXCHANGE:
-        # An existing exchange keeps its historical rate even after Settings is cleared.
-        if (
-            entry.kind != TransactionKind.EXCHANGE
-            and not UserSettings.objects.filter(user=user, exchange_rate__isnull=False).exists()
-        ):
-            raise ValidationError({"exchange_rate": ["Save an exchange rate in Settings first."]})
-        rate = values["exchange_rate"]
-        received = exchange_amount(values["amount"], values["currency"], rate)
-        if received != values["received_amount"]:
-            raise ValidationError({"received_amount": ["Review the recalculated exchange amount."]})
-    destination = None
-    if values["kind"] == TransactionKind.TRANSFER:
-        destination = (
-            Account.objects.filter(user=user, pk=values.get("destination"))
-            .select_related("opening")
-            .first()
-        )
-        if destination is None or (
-            destination.archived and (entry_id is None or entry.destination_id != destination.pk)
-        ):
-            raise ValidationError({"destination": ["Choose an active destination account."]})
-        if destination.pk == account.pk:
-            raise ValidationError({"destination": ["Choose a different account."]})
-        if values["date"] < destination.opening.effective_date:
-            raise ValidationError(
-                {"date": ["Choose a date on or after both accounts' opening dates."]}
-            )
-    category = None
-    if values["kind"] == TransactionKind.EXPENSE:
-        category = ExpenseCategory.objects.filter(user=user, pk=values["category"]).first()
-        if category is None or (
-            category.archived and (entry_id is None or entry.category_id != category.pk)
-        ):
-            raise ValidationError({"category": ["Choose an active expense category."]})
+    exchange_rate, received_amount = exchange_terms(user, values, entry)
+    destination = chosen_destination(user, values, account)
+    category = chosen_category(user, values, entry)
+
     entry.account = account
     entry.destination = destination
-    entry.exchange_rate = rate
-    entry.received_amount = received
     entry.category = category
+    entry.exchange_rate = exchange_rate
+    entry.received_amount = received_amount
     for field in ("kind", "currency", "amount", "date", "note"):
         setattr(entry, field, values[field])
     if entry_id is not None:
         entry.version += 1
     entry.save()
-    affected.update(affected_accounts(entry))
-    for account_id, currency in affected:
-        check_history(user, account_id, currency)
+    check_histories(user, affected | affected_accounts(entry))
     return transactions_for(user).get(pk=entry.pk), entry_id is None
 
 
 @transaction.atomic
 def delete_transaction(user: User, entry_id: int, version: int) -> None:
-    User.objects.select_for_update().get(pk=user.pk)
-    entry = get_object_or_404(transactions_for(user), pk=entry_id)
-    if entry.debt_id is not None:
-        raise ValidationError({"kind": ["Manage debt movements in Debts."]})
+    lock_user(user)
+    tombstone(user, editable_transaction(user, entry_id, version))
+
+
+@transaction.atomic
+def undo_delete_transaction(user: User, entry_id: int, version: int) -> MoneyTransaction:
+    lock_user(user)
+    # Debt money returns through Debts, which also checks what is still owed.
+    entry = get_object_or_404(
+        MoneyTransaction.objects.select_related("account__opening", "destination__opening"),
+        user=user,
+        pk=entry_id,
+        debt__isnull=True,
+        deleted_at__isnull=False,
+    )
     if entry.version != version:
         raise LedgerConflict()
-    # Retain a tombstone so a retried create request can never recreate deleted money.
-    entry.deleted_at = timezone.now()
-    entry.version += 1
-    entry.save(update_fields=["deleted_at", "version", "updated_at"])
-    for account_id, currency in affected_accounts(entry):
-        check_history(user, account_id, currency)
+    bring_back(user, entry)
+    return transactions_for(user).get(pk=entry.pk)

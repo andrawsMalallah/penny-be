@@ -4,10 +4,10 @@ import re
 import uuid
 from datetime import timedelta
 from decimal import Decimal
-from io import StringIO
 
+import pyotp
+from django.contrib.auth.hashers import make_password
 from django.core import mail
-from django.core.management import call_command
 from django.test import TestCase
 from django.utils import timezone
 from rest_framework.test import APIClient
@@ -31,9 +31,12 @@ from app.identity.models import (
     EmailVerification,
     Registration,
     SignedInSession,
+    TwoFactorSettings,
     User,
     UserSettings,
 )
+from app.identity.services.old_records import clear_old_records
+from app.identity.services.two_factor import encryption
 
 
 class AccountDeletionTests(TestCase):
@@ -65,10 +68,14 @@ class AccountDeletionTests(TestCase):
         self.assertEqual(response.status_code, 200)
         return client
 
+    def ask_for_code(self, client: APIClient | None = None, **values: object):
+        body = {"current_password": self.password, **values}
+        return self.post(client or self.client, "request", body)
+
     def request_code(self, client: APIClient | None = None) -> str:
-        response = self.post(client or self.client, "request", {})
+        response = self.ask_for_code(client)
         self.assertEqual(response.status_code, 202)
-        return re.search(r"[0-9]{6}", mail.outbox[-1].body).group()
+        return re.search(r"(?m)^[0-9]{6}$", mail.outbox[-1].body).group()
 
     def confirm(self, code: str, client: APIClient | None = None, *, confirmation: bool = True):
         return self.post(
@@ -180,6 +187,37 @@ class AccountDeletionTests(TestCase):
         self.assertTrue(Registration.objects.filter(pk=unrelated_draft.pk).exists())
         self.assertEqual(other_device.get("/api/v1/auth/me/").status_code, 200)
 
+    def test_code_is_sent_only_with_the_current_password(self) -> None:
+        for body in ({}, {"current_password": "wrong"}):
+            with self.subTest(body=body):
+                response = self.post(self.client, "request", body)
+                self.assertEqual(response.status_code, 400)
+                self.assertEqual(list(response.json()), ["current_password"])
+        self.assertEqual(mail.outbox, [])
+        self.assertFalse(AccountDeletionChallenge.objects.exists())
+
+    def test_two_factor_account_also_needs_an_authenticator_or_recovery_code(self) -> None:
+        secret = pyotp.random_base32()
+        TwoFactorSettings.objects.create(
+            user=self.user,
+            enabled=True,
+            secret_ciphertext=encryption().encrypt(secret.encode()).decode(),
+            recovery_hashes=[make_password("0123456789abcdef")],
+        )
+        for proof in ({}, {"otp": "0" * 16, "recovery": True}):
+            with self.subTest(proof=proof):
+                response = self.ask_for_code(**proof)
+                self.assertEqual(response.status_code, 400)
+                self.assertEqual(list(response.json()), ["otp"])
+        self.assertEqual(mail.outbox, [])
+        code = pyotp.TOTP(secret).now()
+        self.assertEqual(self.ask_for_code(otp=code).status_code, 202)
+        # The same authenticator code never works twice.
+        self.assertEqual(self.ask_for_code(otp=code).status_code, 400)
+        recovery = {"otp": "0123456789abcdef", "recovery": True}
+        self.assertEqual(self.ask_for_code(**recovery).status_code, 202)
+        self.assertEqual(len(mail.outbox), 2)
+
     def test_code_is_single_use_and_wrong_code_cannot_delete(self) -> None:
         code = self.request_code()
         self.assertEqual(self.confirm("999999" if code != "999999" else "000000").status_code, 400)
@@ -195,16 +233,14 @@ class AccountDeletionTests(TestCase):
         self.assertEqual(self.confirm(code).status_code, 400)
         self.assertTrue(User.objects.filter(pk=self.user.pk).exists())
 
-    def test_expired_deletion_code_is_cleared_by_bounded_cleanup(self) -> None:
+    def test_expired_deletion_code_is_cleared_by_cleanup(self) -> None:
         code = self.request_code()
         challenge = AccountDeletionChallenge.objects.get(user=self.user)
         challenge.expires_at = timezone.now() - timedelta(seconds=1)
         challenge.save(update_fields=["expires_at"])
-        output = StringIO()
-        call_command("purge_expired_codes", stdout=output)
+        clear_old_records()
         challenge.refresh_from_db()
         self.assertEqual(challenge.code_hash, "")
-        self.assertIn("Expired code hashes cleared: 1", output.getvalue())
         self.assertEqual(self.confirm(code).status_code, 400)
         self.assertTrue(User.objects.filter(pk=self.user.pk).exists())
 

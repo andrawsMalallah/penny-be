@@ -9,6 +9,6 @@ __pycache__
 .ruff_cache
 .coverage
 htmlcov
-docs
-scripts
+**/tests
+config/test_settings.py
 *.sqlite3

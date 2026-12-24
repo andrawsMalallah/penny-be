@@ -3,7 +3,6 @@
 from calendar import monthrange
 from datetime import date, timedelta
 from decimal import Decimal, localcontext
-from zoneinfo import ZoneInfo
 
 from django.db import transaction
 from django.db.models import DecimalField, F, OuterRef, Q, QuerySet, Subquery, Sum, Value
@@ -13,7 +12,9 @@ from rest_framework.exceptions import ValidationError
 
 from app.finance.models import Debt, MoneyTransaction
 from app.finance.services.accounts import accounts_for
+from app.finance.services.ledger import today_in
 from app.identity.models import User
+from app.identity.services.locks import lock_user
 
 CURRENCIES = ("IQD", "USD")
 MONEY = DecimalField(max_digits=50, decimal_places=2)
@@ -31,7 +32,7 @@ def shift_month(value: date, offset: int) -> date:
 
 
 def report_period(values: dict) -> dict:
-    today = timezone.localdate(timezone.now(), ZoneInfo(values["timezone"]))
+    today = today_in(values["timezone"])
     first = today.replace(day=1)
     period = values["period"]
     if period == "this_month":
@@ -117,14 +118,21 @@ def activity_totals(user: User, start: date, end: date) -> dict:
 def summary(user: User, period: dict) -> dict:
     # Finance writes take this same lock. Keep all sections of one report coherent
     # without persisting a cache or changing any financial row.
-    User.objects.select_for_update().get(pk=user.pk)
+    lock_user(user)
     with localcontext() as precision:
         precision.prec = 60
         balances = accounts_for(user).aggregate(
             **{
                 currency: Sum(f"balance_{currency.lower()}", output_field=MONEY)
                 for currency in CURRENCIES
-            }
+            },
+            # Accounts archived before they had to be empty may still hold money.
+            **{
+                f"archived_{currency}": Sum(
+                    f"balance_{currency.lower()}", filter=Q(archived=True), output_field=MONEY
+                )
+                for currency in CURRENCIES
+            },
         )
         debts = {
             (row["currency"], row["direction"]): row["total"]
@@ -140,6 +148,7 @@ def summary(user: User, period: dict) -> dict:
             )
             current[currency] = {
                 "held": money(held),
+                "archived": money(balances[f"archived_{currency}"]),
                 "owed_to_me": money(owed_to_me),
                 "i_owe": money(i_owe),
                 "net": money(held + owed_to_me - i_owe),

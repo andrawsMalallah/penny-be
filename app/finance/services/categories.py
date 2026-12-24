@@ -1,10 +1,14 @@
 from django.db import transaction
-from django.db.models import QuerySet
+from django.db.models import Q, QuerySet
 from django.shortcuts import get_object_or_404
 from rest_framework.exceptions import ValidationError
 
 from app.finance.models import CategorySetup, ExpenseCategory
+from app.finance.services.budgets import has_budget_from
+from app.finance.services.ledger import today_in
+from app.finance.services.recurring import unfinished_plans
 from app.identity.models import User
+from app.identity.services.locks import lock_user
 
 STARTER_CATEGORIES = (
     ("Food & groceries", "الطعام والبقالة"),
@@ -22,10 +26,17 @@ def categories_for(user: User) -> QuerySet[ExpenseCategory]:
     return ExpenseCategory.objects.filter(user=user)
 
 
+def category_name_contains(search: str, prefix: str = "") -> Q:
+    """Match either language; the prefix reaches a category through a related record."""
+    return Q(**{f"{prefix}name_en__icontains": search}) | Q(
+        **{f"{prefix}name_ar__icontains": search}
+    )
+
+
 @transaction.atomic
 def initialize_categories(user: User) -> None:
     # All category writes share the finance user lock, including first-use setup.
-    User.objects.select_for_update().get(pk=user.pk)
+    lock_user(user)
     if CategorySetup.objects.filter(user=user).exists():
         return
     ExpenseCategory.objects.bulk_create(
@@ -39,7 +50,7 @@ def initialize_categories(user: User) -> None:
 
 @transaction.atomic
 def save_category(user: User, values: dict, category_id: int | None = None) -> ExpenseCategory:
-    User.objects.select_for_update().get(pk=user.pk)
+    lock_user(user)
     initialize_categories(user)
     category = (
         get_object_or_404(categories_for(user), pk=category_id)
@@ -65,10 +76,31 @@ def save_category(user: User, values: dict, category_id: int | None = None) -> E
     return category
 
 
+def category_archive_blockers(
+    user: User, category: ExpenseCategory, timezone: str | None = None
+) -> dict:
+    this_month = today_in(timezone or user.timezone).replace(day=1)
+    return {
+        **unfinished_plans(user, category=category),
+        "has_budget": has_budget_from(user, category, this_month),
+    }
+
+
 @transaction.atomic
-def archive_category(user: User, category_id: int, archived: bool) -> ExpenseCategory:
-    User.objects.select_for_update().get(pk=user.pk)
+def archive_category(
+    user: User, category_id: int, archived: bool, timezone: str | None = None
+) -> ExpenseCategory:
+    lock_user(user)
     category = get_object_or_404(categories_for(user), pk=category_id)
+    if archived and not category.archived:
+        blockers = category_archive_blockers(user, category, timezone)
+        errors = {}
+        if blockers["plan_count"]:
+            errors["plans"] = ["Stop this category's recurring plans or change their category."]
+        if blockers["has_budget"]:
+            errors["budget"] = ["Delete this category's current and later budgets first."]
+        if errors:
+            raise ValidationError(errors)
     category.archived = archived
     category.save(update_fields=["archived"])
     return category

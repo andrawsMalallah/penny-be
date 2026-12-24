@@ -1,34 +1,18 @@
 import django.db.models.deletion
+import django.db.models.functions.text
 from django.conf import settings
 from django.db import migrations, models
-from django.db.models.functions import Lower
 
 
 class Migration(migrations.Migration):
+    initial = True
+
     dependencies = [
-        ("finance", "0001_initial"),
-        migrations.swappable_dependency(settings.AUTH_USER_MODEL),
+        ("finance", "0004_category_setup"),
+        ("identity", "0001_user"),
     ]
 
     operations = [
-        migrations.CreateModel(
-            name="CategorySetup",
-            fields=[
-                (
-                    "id",
-                    models.BigAutoField(
-                        auto_created=True, primary_key=True, serialize=False, verbose_name="ID"
-                    ),
-                ),
-                ("initialized_at", models.DateTimeField(auto_now_add=True)),
-                (
-                    "user",
-                    models.OneToOneField(
-                        on_delete=django.db.models.deletion.CASCADE, to=settings.AUTH_USER_MODEL
-                    ),
-                ),
-            ],
-        ),
         migrations.CreateModel(
             name="ExpenseCategory",
             fields=[
@@ -38,15 +22,15 @@ class Migration(migrations.Migration):
                         auto_created=True, primary_key=True, serialize=False, verbose_name="ID"
                     ),
                 ),
-                ("name_en", models.CharField(blank=True, max_length=100)),
-                ("name_ar", models.CharField(blank=True, max_length=100)),
-                ("archived", models.BooleanField(default=False)),
                 (
                     "user",
                     models.ForeignKey(
                         on_delete=django.db.models.deletion.CASCADE, to=settings.AUTH_USER_MODEL
                     ),
                 ),
+                ("name_en", models.CharField(blank=True, max_length=100)),
+                ("name_ar", models.CharField(blank=True, max_length=100)),
+                ("archived", models.BooleanField(default=False)),
             ],
             options={
                 "ordering": ["id"],
@@ -57,18 +41,19 @@ class Migration(migrations.Migration):
                 ],
                 "constraints": [
                     models.CheckConstraint(
-                        condition=~models.Q(name_en="", name_ar=""), name="category_has_name"
+                        condition=models.Q(("name_ar", ""), ("name_en", ""), _negated=True),
+                        name="category_has_name",
                     ),
                     models.UniqueConstraint(
-                        Lower("name_en"),
-                        "user",
-                        condition=~models.Q(name_en=""),
+                        django.db.models.functions.text.Lower("name_en"),
+                        models.F("user"),
+                        condition=models.Q(("name_en", ""), _negated=True),
                         name="unique_category_english_name",
                     ),
                     models.UniqueConstraint(
-                        Lower("name_ar"),
-                        "user",
-                        condition=~models.Q(name_ar=""),
+                        django.db.models.functions.text.Lower("name_ar"),
+                        models.F("user"),
+                        condition=models.Q(("name_ar", ""), _negated=True),
                         name="unique_category_arabic_name",
                     ),
                 ],

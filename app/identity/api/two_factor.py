@@ -3,6 +3,7 @@ from rest_framework.permissions import AllowAny
 from rest_framework.request import Request
 from rest_framework.response import Response
 
+from app.api_helpers import validated_input
 from app.identity.api.serializers import (
     CurrentUserSerializer,
     FactorManagementSerializer,
@@ -11,6 +12,7 @@ from app.identity.api.serializers import (
 )
 from app.identity.api.views import ProtectedAPIView
 from app.identity.models import TwoFactorSettings
+from app.identity.services.client_address import client_address
 from app.identity.services.two_factor import (
     begin_setup,
     cancel_setup,
@@ -46,13 +48,12 @@ class FactorLoginView(ProtectedAPIView):
         return Response({"pending": pending})
 
     def post(self, request: Request) -> Response:
-        serializer = FactorProofSerializer(data=request.data)
-        serializer.is_valid(raise_exception=True)
+        values = validated_input(FactorProofSerializer, request.data)
         user = finish_login(
             request._request,
-            serializer.validated_data["otp"],
-            serializer.validated_data["recovery"],
-            request.META.get("REMOTE_ADDR", "unknown"),
+            values["otp"],
+            values["recovery"],
+            client_address(request),
         )
         return Response(CurrentUserSerializer(user).data)
 
@@ -67,10 +68,9 @@ class FactorLoginCancelView(ProtectedAPIView):
 
 class FactorSetupView(ProtectedAPIView):
     def post(self, request: Request) -> Response:
-        serializer = PasswordConfirmationSerializer(data=request.data)
-        serializer.is_valid(raise_exception=True)
-        enforce_factor_limits(request.user.pk, request.META.get("REMOTE_ADDR", "unknown"))
-        return Response(begin_setup(request._request, serializer.validated_data["password"]))
+        values = validated_input(PasswordConfirmationSerializer, request.data)
+        enforce_factor_limits(request.user.pk, client_address(request))
+        return Response(begin_setup(request._request, values["password"]))
 
 
 class FactorSetupCancelView(ProtectedAPIView):
@@ -81,12 +81,11 @@ class FactorSetupCancelView(ProtectedAPIView):
 
 class FactorEnableView(ProtectedAPIView):
     def post(self, request: Request) -> Response:
-        serializer = FactorProofSerializer(data=request.data)
-        serializer.is_valid(raise_exception=True)
-        enforce_factor_limits(request.user.pk, request.META.get("REMOTE_ADDR", "unknown"))
-        if serializer.validated_data["recovery"]:
+        values = validated_input(FactorProofSerializer, request.data)
+        enforce_factor_limits(request.user.pk, client_address(request))
+        if values["recovery"]:
             raise invalid_factor()
-        codes = enable_two_factor(request._request, serializer.validated_data["otp"])
+        codes = enable_two_factor(request._request, values["otp"])
         return Response({"recovery_codes": codes})
 
 
@@ -94,10 +93,8 @@ class FactorManageView(ProtectedAPIView):
     disable = False
 
     def post(self, request: Request) -> Response:
-        serializer = FactorManagementSerializer(data=request.data)
-        serializer.is_valid(raise_exception=True)
-        enforce_factor_limits(request.user.pk, request.META.get("REMOTE_ADDR", "unknown"))
-        values = serializer.validated_data
+        values = validated_input(FactorManagementSerializer, request.data)
+        enforce_factor_limits(request.user.pk, client_address(request))
         codes = manage_two_factor(
             request._request,
             values["password"],

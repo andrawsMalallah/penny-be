@@ -115,7 +115,9 @@ class AccountTargetTests(TestCase):
         self.assertEqual(self.post(path, values).status_code, 403)
 
     def test_archive_restore_preserve_targets_and_archived_edit_is_rejected(self) -> None:
-        account = self.create(target_iqd="80", target_usd="200").json()
+        account = self.create(
+            target_iqd="80", target_usd="200", opening_iqd="0", opening_usd="0"
+        ).json()
         path = f"accounts/{account['id']}/"
         self.assertEqual(
             self.post(path + "archive/", {"archived": True}).json()["target_usd"], "200.00"

@@ -36,6 +36,16 @@ class BrevoEmailBackendTests(SimpleTestCase):
         )
 
     @patch("config.brevo_email.request.urlopen")
+    def test_sends_the_html_version_when_there_is_one(self, open_url: MagicMock) -> None:
+        open_url.return_value.__enter__.return_value.status = 201
+
+        send_mail("Code", "123456", None, ["reader@example.com"], html_message="<b>123456</b>")
+
+        payload = json.loads(open_url.call_args.args[0].data)
+        self.assertEqual(payload["textContent"], "123456")
+        self.assertEqual(payload["htmlContent"], "<b>123456</b>")
+
+    @patch("config.brevo_email.request.urlopen")
     def test_provider_errors_do_not_expose_private_response(self, open_url: MagicMock) -> None:
         open_url.side_effect = HTTPError(
             "https://api.brevo.com/v3/smtp/email", 401, "private provider detail", None, None

@@ -1,3 +1,4 @@
+from datetime import date
 from decimal import Decimal
 
 from django.db import transaction
@@ -21,18 +22,19 @@ from rest_framework.exceptions import APIException, ValidationError
 from app.finance.models import (
     Account,
     AccountGroup,
-    Debt,
     MoneyTransaction,
     OpeningBalance,
-    RecurringSchedule,
 )
-from app.finance.services.ledger import opening_date
+from app.finance.services.debts import debts_for
+from app.finance.services.ledger import check_histories, opening_date, today_in
+from app.finance.services.recurring import NAMED_BLOCKERS, unfinished_plans, waiting_plans
 from app.identity.models import User, UserSettings
+from app.identity.services.locks import lock_user
 
 
-class AccountTargetConflict(APIException):
+class AccountConflict(APIException):
     status_code = 409
-    default_detail = "These targets changed. Cancel and refresh Accounts before editing again."
+    default_detail = "This account changed. Cancel and refresh Accounts before editing again."
 
 
 def accounts_for(user: User) -> QuerySet[Account]:
@@ -92,36 +94,83 @@ def unique_name(
 
 @transaction.atomic
 def save_group(user: User, values: dict, group_id: int | None = None) -> AccountGroup:
-    User.objects.select_for_update().get(pk=user.pk)
+    lock_user(user)
     group = (
         get_object_or_404(AccountGroup, user=user, pk=group_id)
         if group_id
         else AccountGroup(user=user)
     )
+    if group.archived:
+        raise ValidationError({"name": ["Restore this group before editing it."]})
     unique_name(AccountGroup, user, values["name"], group_id)
     group.name = values["name"]
     group.save()
     return group
 
 
+def check_opening_date(user: User, account: Account, opened_on: date, zone: str) -> None:
+    if opened_on > today_in(zone):
+        raise ValidationError({"opening_date": ["Future dates are not allowed."]})
+    if (
+        account.pk
+        and MoneyTransaction.objects.filter(
+            Q(account=account) | Q(destination=account),
+            user=user,
+            deleted_at__isnull=True,
+            date__lt=opened_on,
+        ).exists()
+    ):
+        raise ValidationError(
+            {"opening_date": ["The opening date cannot be after this account's first entry."]}
+        )
+    # A payment due before the opening date could no longer be confirmed on its own date.
+    if account.pk and any(
+        plan.waiting_since < opened_on
+        for plan in waiting_plans(user, today_in(zone))
+        if plan.account_id == account.pk
+    ):
+        raise ValidationError(
+            {
+                "opening_date": [
+                    "A recurring payment from before this date is still waiting. "
+                    "Confirm or skip it first, or choose an earlier date."
+                ]
+            }
+        )
+
+
+def save_opening(user: User, account: Account, values: dict) -> None:
+    """Record opening money, or correct it without turning the difference into income."""
+    zone = values.get("timezone", user.timezone)
+    opening = OpeningBalance.objects.filter(account=account).first()
+    if opening is None:
+        opening = OpeningBalance(account=account, effective_date=opening_date(timezone.now(), zone))
+    if "opening_date" in values:
+        check_opening_date(user, account, values["opening_date"], zone)
+        opening.effective_date = values["opening_date"]
+    opening.iqd = values.get("opening_iqd", opening.iqd)
+    opening.usd = values.get("opening_usd", opening.usd)
+    opening.save()
+    check_histories(user, {(account.pk, "IQD"), (account.pk, "USD")})
+
+
 @transaction.atomic
 def save_account(user: User, values: dict, account_id: int | None = None) -> Account:
     # Finance/settings writes share the user lock so archive/default changes cannot race.
-    User.objects.select_for_update().get(pk=user.pk)
+    lock_user(user)
     account = (
         get_object_or_404(Account, user=user, pk=account_id) if account_id else Account(user=user)
     )
     if account.archived:
         raise ValidationError({"name": ["Restore this account before editing it."]})
     target_fields = {"target_iqd", "target_usd"} & values.keys()
-    # Older metadata-only requests preserve targets. Target changes require the read version.
-    if account_id and target_fields:
+    opening_fields = {"opening_iqd", "opening_usd", "opening_date"} & values.keys()
+    # Older metadata-only requests preserve money fields. Changing those needs the read version.
+    if account_id and (target_fields or opening_fields):
         if "target_version" not in values:
-            raise ValidationError(
-                {"target_version": ["Refresh the account before editing targets."]}
-            )
+            raise ValidationError({"target_version": ["Refresh the account before editing it."]})
         if values["target_version"] != account.target_version:
-            raise AccountTargetConflict()
+            raise AccountConflict()
         account.target_version += 1
     for field in target_fields:
         setattr(account, field, values[field])
@@ -129,22 +178,51 @@ def save_account(user: User, values: dict, account_id: int | None = None) -> Acc
     account.name = values["name"]
     account.group = available_group(user, values["group"])
     account.save()
-    if account_id is None:
-        OpeningBalance.objects.create(
-            account=account,
-            iqd=values["opening_iqd"],
-            usd=values["opening_usd"],
-            effective_date=opening_date(timezone.now(), values.get("timezone", user.timezone)),
-        )
+    if account_id is None or opening_fields:
+        save_opening(user, account, values)
     return accounts_for(user).get(pk=account.pk)
+
+
+def account_archive_blockers(user: User, account: Account) -> dict:
+    """List what still depends on an account from accounts_for, so the page can say exactly."""
+    people = (
+        debts_for(user)
+        .filter(account=account, remaining__gt=0)
+        .order_by("person__name")
+        .values_list("person__name", flat=True)
+    )
+    return {
+        "balance_iqd": f"{account.balance_iqd:.2f}",
+        "balance_usd": f"{account.balance_usd:.2f}",
+        **unfinished_plans(user, account=account),
+        "debt_count": people.count(),
+        "debts": list(people[:NAMED_BLOCKERS]),
+    }
+
+
+def refuse_linked_account(user: User, account: Account) -> None:
+    blockers = account_archive_blockers(user, account)
+    errors = {}
+    if account.balance_iqd or account.balance_usd:
+        errors["balance"] = ["This account still holds money. Move it to another account first."]
+    if blockers["plan_count"]:
+        errors["plans"] = ["Stop this account's recurring plans or move them to another account."]
+    if blockers["debt_count"]:
+        errors["debts"] = ["Settle this account's open debts or move them to another account."]
+    if errors:
+        raise ValidationError(errors)
 
 
 @transaction.atomic
 def archive_account(user: User, account_id: int, archived: bool) -> Account:
-    User.objects.select_for_update().get(pk=user.pk)
+    lock_user(user)
     account = get_object_or_404(accounts_for(user), pk=account_id)
-    if not archived:
-        available_group(user, account.group_id)
+    if archived and not account.archived:
+        refuse_linked_account(user, account)
+    if not archived and account.group is not None and account.group.archived:
+        # An active account never sits in an archived group, so both come back together.
+        account.group.archived = False
+        account.group.save(update_fields=["archived"])
     account.archived = archived
     account.save(update_fields=["archived"])
     if archived:
@@ -153,31 +231,8 @@ def archive_account(user: User, account_id: int, archived: bool) -> Account:
 
 
 @transaction.atomic
-def delete_archived_account(user: User, account_id: int) -> None:
-    User.objects.select_for_update().get(pk=user.pk)
-    account = get_object_or_404(Account, user=user, pk=account_id)
-    if not account.archived:
-        raise ValidationError({"account": ["Archive this account before deleting it."]})
-    if (
-        MoneyTransaction.objects.filter(Q(account=account) | Q(destination=account)).exists()
-        or Debt.objects.filter(account=account).exists()
-        or RecurringSchedule.objects.filter(account=account).exists()
-    ):
-        raise ValidationError(
-            {
-                "account": [
-                    "This account has financial history or a recurring plan and cannot be deleted."
-                ]
-            }
-        )
-    UserSettings.objects.filter(user=user, default_account=account).update(default_account=None)
-    OpeningBalance.objects.filter(account=account).delete()
-    account.delete()
-
-
-@transaction.atomic
 def archive_group(user: User, group_id: int, archived: bool) -> AccountGroup:
-    User.objects.select_for_update().get(pk=user.pk)
+    lock_user(user)
     group = get_object_or_404(AccountGroup, pk=group_id, user=user)
     if archived and Account.objects.filter(group=group, archived=False).exists():
         raise ValidationError({"group": ["Move or archive this group's active accounts first."]})

@@ -4,7 +4,6 @@ from calendar import monthrange
 from datetime import date, timedelta
 from decimal import localcontext
 from urllib.parse import urlencode
-from zoneinfo import ZoneInfo
 
 from django.core.paginator import EmptyPage, Paginator
 from django.db import transaction
@@ -20,11 +19,13 @@ from app.finance.services.analytics import (
     shift_month,
 )
 from app.finance.services.budgets import active_categories, budget_rows
+from app.finance.services.ledger import today_in
 from app.identity.models import User
+from app.identity.services.locks import lock_user
 
 
 def monthly_period(month: date, zone: str) -> dict:
-    today = timezone.localdate(timezone.now(), ZoneInfo(zone))
+    today = today_in(zone)
     first = today.replace(day=1)
     if month > first or month == date.min:
         raise ValidationError({"month": ["Choose this month or a past month with a prior month."]})
@@ -47,7 +48,7 @@ def monthly_period(month: date, zone: str) -> dict:
 
 @transaction.atomic
 def monthly_review(user: User, period: dict, page: int = 1) -> dict:
-    User.objects.select_for_update().get(pk=user.pk)
+    lock_user(user)
     totals = activity_totals(user, period["start"], period["end"])
     before = activity_totals(user, period["previous_start"], period["previous_end"])
     activity = {}

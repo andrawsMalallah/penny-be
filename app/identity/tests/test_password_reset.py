@@ -31,7 +31,7 @@ class PasswordResetTests(TestCase):
     def request_code(self, client: APIClient | None = None) -> str:
         response = self.post("password-reset/", {"email": self.user.email}, client)
         self.assertEqual(response.status_code, 202)
-        return re.search(r"[0-9]{6}", mail.outbox[-1].body).group()
+        return re.search(r"(?m)^[0-9]{6}$", mail.outbox[-1].body).group()
 
     def verify(self, code: str, client: APIClient | None = None):
         return self.post("password-reset/verify/", {"code": code}, client)
@@ -93,7 +93,7 @@ class PasswordResetTests(TestCase):
         self.assertEqual(len(mail.outbox), 0)
         User.objects.filter(pk=self.user.pk).update(is_active=True, email_verified=True)
         with patch(
-            "app.identity.services.password_reset.send_mail",
+            "app.identity.services.email_codes.send_mail",
             side_effect=RuntimeError("private SMTP error"),
         ):
             response = self.post("password-reset/", {"email": self.user.email})
@@ -221,7 +221,7 @@ class PasswordResetTests(TestCase):
 
     def test_failed_replacement_and_superseded_smtp_cannot_reactivate_code(self) -> None:
         first = self.request_code()
-        with patch("app.identity.services.password_reset.send_mail", return_value=0):
+        with patch("app.identity.services.email_codes.send_mail", return_value=0):
             self.post("password-reset/", {"email": self.user.email})
         self.assertEqual(self.verify(first).status_code, 400)
 
@@ -231,6 +231,6 @@ class PasswordResetTests(TestCase):
             PasswordReset.objects.update(generation=uuid.uuid4())
             return 1
 
-        with patch("app.identity.services.password_reset.send_mail", side_effect=superseded):
+        with patch("app.identity.services.email_codes.send_mail", side_effect=superseded):
             self.post("password-reset/", {"email": self.user.email})
         self.assertEqual(PasswordReset.objects.get().code_hash, "")

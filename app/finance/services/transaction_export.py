@@ -12,6 +12,7 @@ from rest_framework.exceptions import APIException
 from app.finance.models import MoneyTransaction
 from app.finance.services.ledger import transactions_for
 from app.identity.models import User
+from app.identity.services.locks import lock_user
 
 HEADERS = {
     "en": [
@@ -115,7 +116,7 @@ def export_row(entry: MoneyTransaction, language: str) -> list[str]:
 def export_transactions(user: User, values: dict) -> BinaryIO:
     # All finance mutations use this lock. Finish the snapshot before sending any bytes,
     # so slow downloads cannot hold the lock and failures cannot produce a partial CSV.
-    User.objects.select_for_update().get(pk=user.pk)
+    lock_user(user)
     queryset = transactions_for(user, values)
     if queryset.count() != values["expected_count"]:
         raise ExportCountChanged()

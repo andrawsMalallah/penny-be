@@ -235,7 +235,7 @@ class TwoFactorTests(TestCase):
         self.login(device)
         reset = APIClient()
         self.post("password-reset", {"email": self.user.email}, reset)
-        email_code = re.search(r"[0-9]{6}", mail.outbox[-1].body).group()
+        email_code = re.search(r"(?m)^[0-9]{6}$", mail.outbox[-1].body).group()
         self.post("password-reset/verify", {"code": email_code}, reset)
         new_password = "A different private phrase 582!"
         self.assertEqual(

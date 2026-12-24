@@ -17,6 +17,7 @@ from app.finance.models import (
     TransactionKind,
 )
 from app.identity.models import User
+from app.identity.services.locks import lock_user
 
 
 class BudgetConflict(APIException):
@@ -102,15 +103,30 @@ def active_categories(user: User, month: date) -> QuerySet[ExpenseCategory]:
     )
 
 
+def has_budget_from(user: User, category: ExpenseCategory, month: date) -> bool:
+    """Whether a limit applies in this month or is already planned for a later one."""
+    if active_categories(user, month).filter(pk=category.pk).exists():
+        return True
+    return (
+        BudgetRule.objects.filter(schedule__category=category, month__gt=month)
+        .filter(Q(limit_iqd__isnull=False) | Q(limit_usd__isnull=False))
+        .exists()
+    )
+
+
+def refuse_archived_category(category: ExpenseCategory) -> None:
+    if category.archived:
+        raise ValidationError({"category": ["Restore this category before changing its budget."]})
+
+
 @transaction.atomic
 def save_budget(user: User, category_id: int, values: dict) -> dict:
-    User.objects.select_for_update().get(pk=user.pk)
+    lock_user(user)
     category = get_object_or_404(ExpenseCategory, user=user, pk=category_id)
     schedule = BudgetSchedule.objects.filter(category=category).first()
     if values["version"] != (schedule.version if schedule else 0):
         raise BudgetConflict()
-    if category.archived and schedule is None:
-        raise ValidationError({"category": ["Restore this category before creating a budget."]})
+    refuse_archived_category(category)
     if schedule is None:
         schedule = BudgetSchedule.objects.create(category=category)
     month = values["month"]
@@ -131,11 +147,12 @@ def save_budget(user: User, category_id: int, values: dict) -> dict:
 
 @transaction.atomic
 def delete_budget(user: User, category_id: int, month: date, version: int) -> None:
-    User.objects.select_for_update().get(pk=user.pk)
+    lock_user(user)
     category = get_object_or_404(ExpenseCategory, user=user, pk=category_id)
     schedule = get_object_or_404(BudgetSchedule, category=category)
     if schedule.version != version:
         raise BudgetConflict()
+    refuse_archived_category(category)
     current = categories_for_month(user, month).get(pk=category.pk)
     rule = BudgetRule.objects.filter(pk=current.override_rule or current.recurring_rule).first()
     if rule is None or (rule.limit_iqd is None and rule.limit_usd is None):

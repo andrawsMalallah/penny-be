@@ -1,30 +1,54 @@
 import re
+import unicodedata
 from decimal import Decimal
-from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from django.contrib.auth.password_validation import validate_password
 from django.core.exceptions import ValidationError as DjangoValidationError
 from rest_framework import serializers
 
+from app.api_helpers import TimezoneField, is_invisible
 from app.identity.models import SignedInSession, User
 
 
+class DisplayNameField(serializers.CharField):
+    """Store one spelling per visible name, so a lookalike cannot pass the unique-name rule."""
+
+    default_error_messages = {"unreadable": "Use at least one letter or number."}
+
+    def __init__(self, **kwargs: object) -> None:
+        super().__init__(max_length=100, **kwargs)
+
+    def to_internal_value(self, data: object) -> str:
+        # NFKC joins letters typed in parts and turns wide or styled letters into plain ones.
+        typed = unicodedata.normalize("NFKC", super().to_internal_value(data))
+        visible = "".join(character for character in typed if not is_invisible(character))
+        name = " ".join(unicodedata.normalize("NFKC", visible).split())
+        if not any(character.isalnum() for character in name):
+            self.fail("unreadable")
+        return name
+
+
+class LowercaseEmailField(serializers.EmailField):
+    """Accounts are matched by lowercase address."""
+
+    def __init__(self, **kwargs: object) -> None:
+        super().__init__(max_length=254, **kwargs)
+
+    def to_internal_value(self, data: object) -> str:
+        return super().to_internal_value(data).lower()
+
+
+class PasswordField(serializers.CharField):
+    def __init__(self, **kwargs: object) -> None:
+        super().__init__(write_only=True, max_length=256, trim_whitespace=False, **kwargs)
+
+
 class RegistrationSerializer(serializers.Serializer):
-    display_name = serializers.CharField(max_length=100)
-    email = serializers.EmailField(max_length=254)
-    password = serializers.CharField(write_only=True, max_length=256, trim_whitespace=False)
+    display_name = DisplayNameField()
+    email = LowercaseEmailField()
+    password = PasswordField()
     language = serializers.ChoiceField(choices=["en", "ar"])
-    timezone = serializers.CharField(max_length=100)
-
-    def validate_email(self, value: str) -> str:
-        return value.strip().lower()
-
-    def validate_timezone(self, value: str) -> str:
-        try:
-            ZoneInfo(value)
-        except (ZoneInfoNotFoundError, ValueError) as error:
-            raise serializers.ValidationError("Choose a valid device timezone.") from error
-        return value
+    timezone = TimezoneField()
 
     def validate(self, attributes: dict) -> dict:
         candidate = User(email=attributes["email"], display_name=attributes["display_name"])
@@ -73,22 +97,20 @@ class UserSettingsSerializer(serializers.Serializer):
 
 
 class LoginSerializer(serializers.Serializer):
-    email = serializers.EmailField(max_length=254)
-    password = serializers.CharField(write_only=True, max_length=256, trim_whitespace=False)
-
-    def validate_email(self, value: str) -> str:
-        return value.strip().lower()
+    email = LowercaseEmailField()
+    password = PasswordField()
 
 
 class PasswordResetRequestSerializer(serializers.Serializer):
-    email = serializers.EmailField(max_length=254)
-
-    def validate_email(self, value: str) -> str:
-        return value.strip().lower()
+    email = LowercaseEmailField()
 
 
 class PasswordResetCompleteSerializer(serializers.Serializer):
-    password = serializers.CharField(write_only=True, max_length=256, trim_whitespace=False)
+    password = PasswordField()
+
+
+class NameChangeSerializer(serializers.Serializer):
+    display_name = DisplayNameField()
 
 
 class CurrentUserSerializer(serializers.ModelSerializer):
@@ -111,7 +133,7 @@ class SignedInSessionSerializer(serializers.ModelSerializer):
 
 
 class PasswordConfirmationSerializer(serializers.Serializer):
-    password = serializers.CharField(write_only=True, max_length=256, trim_whitespace=False)
+    password = PasswordField()
 
 
 class FactorProofSerializer(serializers.Serializer):
@@ -129,5 +151,30 @@ class FactorProofSerializer(serializers.Serializer):
         return attributes
 
 
+class OptionalFactorProofSerializer(FactorProofSerializer):
+    """The service refuses a missing code when the account uses two-factor."""
+
+    otp = serializers.CharField(
+        write_only=True, max_length=32, trim_whitespace=True, allow_blank=True, default=""
+    )
+
+    def validate(self, attributes: dict) -> dict:
+        return super().validate(attributes) if attributes["otp"] else attributes
+
+
+class PasswordChangeSerializer(OptionalFactorProofSerializer):
+    current_password = PasswordField()
+    new_password = PasswordField()
+
+
+class AccountDeletionRequestSerializer(OptionalFactorProofSerializer):
+    current_password = PasswordField()
+
+
+class EmailChangeSerializer(OptionalFactorProofSerializer):
+    email = LowercaseEmailField()
+    current_password = PasswordField()
+
+
 class FactorManagementSerializer(FactorProofSerializer):
-    password = serializers.CharField(write_only=True, max_length=256, trim_whitespace=False)
+    password = PasswordField()

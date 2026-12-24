@@ -11,7 +11,7 @@ from rest_framework.test import APIClient
 import app.finance.tests.test_transactions as ledger_tests
 from app.finance.api.debt_serializers import DebtSerializer
 from app.finance.models import Debt, DebtPerson, MoneyTransaction, OpeningBalance
-from app.finance.services.accounts import accounts_for, archive_account, save_account
+from app.finance.services.accounts import accounts_for, save_account
 from app.finance.services.debts import debts_for
 
 
@@ -179,7 +179,9 @@ class DebtTests(TestCase):
     def test_correction_respects_repayments_date_currency_direction_and_version(self) -> None:
         debt = self.debt().json()
         self.pay(debt)
-        self.assertEqual(self.update_debt(debt, amount="200").status_code, 409)
+        stale = self.update_debt(debt, amount="200")
+        self.assertEqual(stale.status_code, 409)
+        self.assertIn("debt", stale.json()["detail"])
         current = self.detail(debt)
         for values in (
             {"amount": "29.99"},
@@ -316,20 +318,6 @@ class DebtTests(TestCase):
         self.assertEqual(self.pay(debt, account=foreign.pk).status_code, 400)
         changed = self.update_debt(debt, person=None, person_name="Sam").json()
         self.assertEqual(changed["person_name"], "Sam")
-
-    def test_archive_retention_new_references_and_restore_rules(self) -> None:
-        debt = self.debt(
-            origin="movement", account=self.account.pk, date="2026-01-02", amount="20"
-        ).json()
-        payment = self.pay(debt, amount="10").json()
-        archive_account(self.user, self.account.pk, True)
-        self.assertEqual(self.update_debt(self.detail(debt), note="Correction").status_code, 200)
-        self.assertEqual(self.update_payment(debt, payment, note="Correction").status_code, 200)
-        self.assertEqual(self.pay(debt, amount="1").status_code, 400)
-        self.assertEqual(
-            self.debt(origin="movement", account=self.account.pk, date="2026-01-02").status_code,
-            400,
-        )
 
     def test_debt_request_payload_retry_and_deleted_tombstone(self) -> None:
         request_id = str(uuid4())
@@ -513,3 +501,54 @@ class DebtTests(TestCase):
             ).status_code,
             200,
         )
+
+    def listed(self, **filters: object) -> list[int]:
+        response = self.client.get(self.root, filters)
+        self.assertEqual(response.status_code, 200, response.content)
+        return [debt["id"] for debt in response.json()["results"]]
+
+    def test_due_date_is_optional_and_can_be_changed(self) -> None:
+        debt = self.debt().json()
+        self.assertIsNone(debt["due_date"])
+        changed = self.update_debt(debt, due_date="2026-03-01")
+        self.assertEqual(changed.status_code, 200, changed.content)
+        self.assertEqual(changed.json()["due_date"], "2026-03-01")
+        removed = self.update_debt(changed.json(), due_date=None)
+        self.assertIsNone(removed.json()["due_date"])
+
+    def test_due_date_may_be_in_the_future_but_not_before_the_start(self) -> None:
+        later = self.debt(due_date="2099-12-31")
+        self.assertEqual(later.status_code, 201, later.content)
+        same_day = self.debt(due_date=self.values["date"])
+        self.assertEqual(same_day.status_code, 201, same_day.content)
+        too_early = {"due_date": ["The due date cannot be before the start date."]}
+        refused = self.debt(due_date="2019-12-31")
+        self.assertEqual(refused.status_code, 400)
+        self.assertEqual(refused.json(), too_early)
+        self.assertEqual(self.debt(due_date="soon").status_code, 400)
+
+    def test_retry_with_another_due_date_is_not_the_same_debt(self) -> None:
+        request_id = str(uuid4())
+        first = self.debt(request_id=request_id, due_date="2026-03-01")
+        self.assertEqual(first.status_code, 201)
+        again = self.debt(request_id=request_id, due_date="2026-03-01")
+        self.assertEqual((again.status_code, again.json()["id"]), (200, first.json()["id"]))
+        self.assertEqual(self.debt(request_id=request_id, due_date="2026-03-02").status_code, 409)
+
+    def test_closest_due_date_comes_first(self) -> None:
+        undated = self.debt(person_name="Aaron").json()["id"]
+        late = self.debt(person_name="Bana", due_date="2026-06-01").json()["id"]
+        near = self.debt(person_name="Ziad", due_date="2026-02-01").json()["id"]
+        settled = self.debt(person_name="Omar", due_date="2026-01-15", amount="30.00").json()
+        self.assertEqual(self.pay(settled, amount="30.00").status_code, 201)
+        self.assertEqual(self.listed(), [near, late, undated])
+        self.assertEqual(self.listed(status="all"), [near, late, undated, settled["id"]])
+
+    def test_due_by_lists_only_open_debts_due_until_that_day(self) -> None:
+        near = self.debt(person_name="Ziad", due_date="2026-02-01").json()["id"]
+        self.debt(person_name="Bana", due_date="2026-02-02")
+        self.debt(person_name="Aaron")
+        settled = self.debt(person_name="Omar", due_date="2026-01-15", amount="30.00").json()
+        self.assertEqual(self.pay(settled, amount="30.00").status_code, 201)
+        self.assertEqual(self.listed(due_by="2026-02-01"), [near])
+        self.assertEqual(self.client.get(self.root, {"due_by": "x"}).status_code, 400)

@@ -90,7 +90,13 @@ class AnalyticsTests(TestCase):
         self.assertEqual(response.status_code, 200)
         self.assertEqual(
             response.json()["current"]["USD"],
-            {"held": "0.00", "owed_to_me": "0.00", "i_owe": "0.00", "net": "0.00"},
+            {
+                "held": "0.00",
+                "archived": "0.00",
+                "owed_to_me": "0.00",
+                "i_owe": "0.00",
+                "net": "0.00",
+            },
         )
         self.assertEqual(len(response.json()["trends"]), 6)
         self.assertFalse(Account.objects.filter(user=self.other).exists())
@@ -144,7 +150,13 @@ class AnalyticsTests(TestCase):
         self.assertEqual(data["current"]["IQD"]["held"], "900.00")
         self.assertEqual(
             data["current"]["USD"],
-            {"held": "115.10", "owed_to_me": "0.00", "i_owe": "15.00", "net": "100.10"},
+            {
+                "held": "115.10",
+                "archived": "0.00",
+                "owed_to_me": "0.00",
+                "i_owe": "15.00",
+                "net": "100.10",
+            },
         )
         self.assertTrue(all(row["IQD"]["income"] == "0.00" for row in data["trends"]))
         self.assertEqual(self.get("categories/").json()["count"], 0)

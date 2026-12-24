@@ -37,7 +37,15 @@ class User(AbstractUser):
     objects = UserManager()
 
     class Meta:
-        constraints = [models.UniqueConstraint(Lower("email"), name="unique_user_email_lower")]
+        constraints = [
+            models.UniqueConstraint(Lower("email"), name="unique_user_email_lower"),
+            # Sign-up always requires a name; accounts made without one must not clash.
+            models.UniqueConstraint(
+                Lower("display_name"),
+                condition=~models.Q(display_name=""),
+                name="unique_user_display_name_lower",
+            ),
+        ]
 
 
 class UserSettings(models.Model):
@@ -109,6 +117,17 @@ class AccountDeletionChallenge(models.Model):
     """One active email proof for deleting a signed-in user's account."""
 
     user = models.OneToOneField(User, on_delete=models.CASCADE)
+    generation = models.UUIDField(default=uuid.uuid4)
+    code_hash = models.CharField(max_length=128, blank=True)
+    expires_at = models.DateTimeField(null=True, db_index=True)
+    failed_attempts = models.PositiveSmallIntegerField(default=0)
+
+
+class EmailChange(models.Model):
+    """A new address stays separate from the account until its emailed code is entered."""
+
+    user = models.OneToOneField(User, on_delete=models.CASCADE)
+    new_email = models.EmailField(blank=True)
     generation = models.UUIDField(default=uuid.uuid4)
     code_hash = models.CharField(max_length=128, blank=True)
     expires_at = models.DateTimeField(null=True, db_index=True)

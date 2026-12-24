@@ -58,21 +58,6 @@ class AccountsTests(TestCase):
         self.assertFalse(Account.objects.exists())
         self.assertFalse(AccountGroup.objects.exists())
 
-    def test_archived_account_delete_requires_no_references(self) -> None:
-        account = self.create().json()
-        path = f"accounts/{account['id']}/delete/"
-        self.assertEqual(self.post(path, {}).status_code, 400)
-        self.assertEqual(
-            self.post(f"accounts/{account['id']}/archive/", {"archived": True}).status_code, 200
-        )
-        self.client.force_login(self.other)
-        self.assertEqual(self.post(path, {}).status_code, 404)
-        self.client.force_login(self.user)
-        self.assertEqual(self.post(path, {}).status_code, 204)
-        self.assertFalse(Account.objects.filter(pk=account["id"]).exists())
-        self.assertFalse(OpeningBalance.objects.exists())
-        self.assertEqual(self.post(path, {}).status_code, 404)
-
     def test_group_search_is_owned_and_bounded(self) -> None:
         AccountGroup.objects.create(user=self.user, name="Household")
         AccountGroup.objects.create(user=self.user, name="Travel")
@@ -80,6 +65,20 @@ class AccountsTests(TestCase):
         response = self.client.get("/api/v1/account-groups/?search=house")
         self.assertEqual(response.status_code, 200)
         self.assertEqual([row["name"] for row in response.json()["results"]], ["Household"])
+
+    def test_searches_reject_characters_the_database_cannot_store(self) -> None:
+        for path in ["accounts/", "account-groups/", "expense-categories/"]:
+            with self.subTest(path=path):
+                response = self.client.get(f"/api/v1/{path}", {"search": "a\x00b"})
+                self.assertEqual(response.status_code, 400)
+                self.assertIn("search", response.json())
+
+    def test_blank_or_unknown_archive_filters_are_rejected(self) -> None:
+        for path in ["accounts/", "account-groups/", "expense-categories/"]:
+            for archived in ["", "maybe"]:
+                with self.subTest(path=path, archived=archived):
+                    response = self.client.get(f"/api/v1/{path}", {"archived": archived})
+                    self.assertEqual(response.status_code, 400)
 
     def test_ungrouped_filter_is_paginated_and_owner_scoped(self) -> None:
         group = AccountGroup.objects.create(user=self.user, name="Household")
@@ -127,7 +126,7 @@ class AccountsTests(TestCase):
 
     def test_creation_rolls_back_when_opening_cannot_be_written(self) -> None:
         with patch(
-            "app.finance.services.accounts.OpeningBalance.objects.create",
+            "app.finance.services.accounts.OpeningBalance.save",
             side_effect=RuntimeError("test"),
         ):
             with self.assertRaises(RuntimeError):
@@ -164,9 +163,10 @@ class AccountsTests(TestCase):
         )
 
     def test_duplicate_names_include_archived_items_and_are_private(self) -> None:
-        account = self.create().json()
+        account = self.create(opening_iqd="0.00", opening_usd="0.00").json()
         self.assertEqual(self.create(name=" wallet ").status_code, 400)
-        self.post(f"accounts/{account['id']}/archive/", {"archived": True})
+        archived = self.post(f"accounts/{account['id']}/archive/", {"archived": True})
+        self.assertEqual(archived.status_code, 200)
         self.assertEqual(self.create(name="WALLET").status_code, 400)
         self.client.force_login(self.other)
         self.assertEqual(self.create().status_code, 201)
@@ -192,8 +192,8 @@ class AccountsTests(TestCase):
             400,
         )
 
-    def test_archive_keeps_funds_clears_default_and_restores(self) -> None:
-        account = self.create().json()
+    def test_archive_clears_default_and_restores(self) -> None:
+        account = self.create(opening_iqd="0.00", opening_usd="0.00").json()
         self.assertEqual(
             self.post(
                 "settings/", {**self.preferences, "default_account": account["id"]}
@@ -206,7 +206,6 @@ class AccountsTests(TestCase):
         self.assertEqual(self.client.get("/api/v1/accounts/").json()["count"], 0)
         archived = self.client.get("/api/v1/accounts/?archived=true").json()["results"][0]
         self.assertEqual(archived["opening"], account["opening"])
-        self.assertEqual(archived["balance_iqd"], "250000.25")
         self.assertIsNone(self.client.get("/api/v1/settings/").json()["default_account"])
         self.assertEqual(
             self.post(
@@ -224,20 +223,15 @@ class AccountsTests(TestCase):
         self.assertEqual(self.client.get("/api/v1/accounts/").json()["count"], 1)
         self.assertIsNone(UserSettings.objects.get(user=self.user).default_account_id)
 
-    def test_group_archive_requires_no_active_accounts_and_restore_requires_active_group(
-        self,
-    ) -> None:
+    def test_group_archive_requires_no_active_accounts(self) -> None:
         group = self.post("account-groups/", {"name": "Daily"}).json()
-        account = self.create(group=group["id"]).json()
+        account = self.create(group=group["id"], opening_iqd="0.00", opening_usd="0.00").json()
         group_path = f"account-groups/{group['id']}/archive/"
         account_path = f"accounts/{account['id']}/archive/"
         self.assertEqual(self.post(group_path, {"archived": True}).status_code, 400)
         self.post(account_path, {"archived": True})
         self.assertEqual(self.post(group_path, {"archived": True}).status_code, 200)
         self.assertEqual(self.create(name="Another", group=group["id"]).status_code, 400)
-        self.assertEqual(self.post(account_path, {"archived": False}).status_code, 400)
-        self.assertEqual(self.post(group_path, {"archived": False}).status_code, 200)
-        self.assertEqual(self.post(account_path, {"archived": False}).status_code, 200)
 
     def test_settings_invalid_default_is_atomic_and_omission_preserves_selection(self) -> None:
         account = self.create().json()

@@ -213,12 +213,12 @@ class BudgetTests(TestCase):
         self.client.logout()
         self.assertEqual(self.listing().status_code, 403)
 
-    def test_archived_categories_keep_reports_and_existing_edits(self) -> None:
+    def test_archived_categories_keep_reports_but_not_budget_edits(self) -> None:
         self.post()
         self.category.archived = True
         self.category.save(update_fields=["archived"])
         self.assertTrue(self.listing().json()["results"][0]["archived"])
-        self.assertEqual(self.post(version=1, limit_iqd="200").status_code, 200)
+        self.assertEqual(self.post(version=1, limit_iqd="200").status_code, 400)
         archived = ExpenseCategory.objects.create(user=self.user, name_en="Old", archived=True)
         self.category = archived
         self.assertEqual(self.post().status_code, 400)

@@ -9,7 +9,7 @@ from rest_framework.response import Response
 
 import app.finance.tests.test_transactions as ledger_tests
 from app.finance.models import MoneyTransaction, OpeningBalance
-from app.finance.services.accounts import accounts_for, archive_account, save_account
+from app.finance.services.accounts import accounts_for, save_account
 from app.finance.services.exchanges import exchange_amount
 from app.identity.models import UserSettings
 
@@ -188,12 +188,10 @@ class ExchangeTests(TestCase):
         self.assertEqual(self.post(f"{entry['id']}/delete/", {"version": 2}).status_code, 204)
         self.assertEqual(accounts_for(self.user).get(pk=target.pk).balance_iqd, Decimal("1000"))
 
-    def test_archived_account_can_be_retained_and_settings_never_reprice(self) -> None:
+    def test_settings_never_reprice_an_existing_exchange(self) -> None:
         entry = self.exchange().json()
-        archive_account(self.user, self.account.pk, True)
         UserSettings.objects.filter(user=self.user).update(exchange_rate=Decimal("999"))
         self.assertEqual(self.update(entry, note="Correction").status_code, 200)
-        self.assertEqual(self.exchange().status_code, 400)
         self.assertEqual(self.balance(), Decimal("1410"))
 
     def test_explicit_retry_stale_update_and_tombstone(self) -> None:

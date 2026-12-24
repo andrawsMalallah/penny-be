@@ -4,17 +4,14 @@ from django.db import migrations, models
 
 
 class Migration(migrations.Migration):
+    initial = True
+
     dependencies = [
-        ("identity", "0002_passwordreset"),
+        ("identity", "0005_password_reset"),
         ("sessions", "0001_initial"),
     ]
 
     operations = [
-        migrations.AddField(
-            model_name="user",
-            name="session_generation",
-            field=models.PositiveBigIntegerField(default=0),
-        ),
         migrations.CreateModel(
             name="SignedInSession",
             fields=[
@@ -27,26 +24,24 @@ class Migration(migrations.Migration):
                         to="sessions.session",
                     ),
                 ),
+                (
+                    "user",
+                    models.ForeignKey(
+                        on_delete=django.db.models.deletion.CASCADE, to=settings.AUTH_USER_MODEL
+                    ),
+                ),
                 ("generation", models.PositiveBigIntegerField()),
                 ("browser", models.CharField(max_length=30)),
                 ("device", models.CharField(max_length=30)),
                 ("signed_in_at", models.DateTimeField(null=True)),
                 ("last_active_at", models.DateTimeField()),
-                (
-                    "user",
-                    models.ForeignKey(
-                        on_delete=django.db.models.deletion.CASCADE,
-                        to=settings.AUTH_USER_MODEL,
-                    ),
-                ),
             ],
             options={
                 "indexes": [
                     models.Index(
-                        fields=["user", "-last_active_at", "session"],
-                        name="user_session_activity",
+                        fields=["user", "-last_active_at", "session"], name="user_session_activity"
                     )
-                ]
+                ],
             },
         ),
     ]

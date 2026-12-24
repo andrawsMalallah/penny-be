@@ -4,9 +4,11 @@ from django.db import migrations, models
 
 
 class Migration(migrations.Migration):
+    initial = True
+
     dependencies = [
-        ("identity", "0004_twofactorlogin_twofactorsettings"),
-        migrations.swappable_dependency(settings.AUTH_USER_MODEL),
+        ("finance", "0002_account"),
+        ("identity", "0010_email_change"),
     ]
 
     operations = [
@@ -20,6 +22,21 @@ class Migration(migrations.Migration):
                     ),
                 ),
                 (
+                    "user",
+                    models.OneToOneField(
+                        on_delete=django.db.models.deletion.CASCADE, to=settings.AUTH_USER_MODEL
+                    ),
+                ),
+                (
+                    "default_account",
+                    models.ForeignKey(
+                        blank=True,
+                        null=True,
+                        on_delete=django.db.models.deletion.PROTECT,
+                        to="finance.account",
+                    ),
+                ),
+                (
                     "default_currency",
                     models.CharField(
                         blank=True, choices=[("IQD", "IQD"), ("USD", "USD")], max_length=3
@@ -28,12 +45,6 @@ class Migration(migrations.Migration):
                 (
                     "exchange_rate",
                     models.DecimalField(blank=True, decimal_places=6, max_digits=18, null=True),
-                ),
-                (
-                    "user",
-                    models.OneToOneField(
-                        on_delete=django.db.models.deletion.CASCADE, to=settings.AUTH_USER_MODEL
-                    ),
                 ),
             ],
             options={

@@ -1,5 +1,4 @@
 from django.db import transaction
-from django.db.models import Q
 from django.shortcuts import get_object_or_404
 from rest_framework import serializers
 from rest_framework.pagination import PageNumberPagination
@@ -7,18 +6,18 @@ from rest_framework.request import Request
 from rest_framework.response import Response
 
 import app.finance.services.budgets as budgets
+from app.api_helpers import SearchField, validated_input
 from app.finance.api.serializers import MonthField, StrictSerializer, TargetMoneyField
+from app.finance.services.categories import category_name_contains
 from app.identity.api.views import ProtectedAPIView
-from app.identity.models import User
+from app.identity.services.locks import lock_user
 
 
 class BudgetQuerySerializer(StrictSerializer):
     month = MonthField()
     page = serializers.IntegerField(min_value=1, required=False)
     category = serializers.IntegerField(min_value=1, required=False)
-    category_search = serializers.CharField(
-        max_length=100, required=False, allow_blank=True, trim_whitespace=True
-    )
+    category_search = SearchField()
 
 
 class BudgetInputSerializer(StrictSerializer):
@@ -43,19 +42,17 @@ class BudgetDeleteSerializer(StrictSerializer):
 class BudgetListView(ProtectedAPIView):
     @transaction.atomic
     def get(self, request: Request) -> Response:
-        serializer = BudgetQuerySerializer(data=request.query_params)
-        serializer.is_valid(raise_exception=True)
-        month = serializer.validated_data["month"]
-        User.objects.select_for_update().get(pk=request.user.pk)
+        values = validated_input(BudgetQuerySerializer, request.query_params)
+        month = values["month"]
+        lock_user(request.user)
         paginator = PageNumberPagination()
         active_categories = budgets.active_categories(request.user, month)
-        category_search = serializer.validated_data.get("category_search", "")
-        if category_search:
+        if values.get("category_search"):
             active_categories = active_categories.filter(
-                Q(name_en__icontains=category_search) | Q(name_ar__icontains=category_search)
+                category_name_contains(values["category_search"])
             )
-        if "category" in serializer.validated_data:
-            active_categories = active_categories.filter(pk=serializer.validated_data["category"])
+        if "category" in values:
+            active_categories = active_categories.filter(pk=values["category"])
         categories = paginator.paginate_queryset(active_categories, request)
         return paginator.get_paginated_response(
             budgets.budget_rows(categories, request.user, month)
@@ -65,22 +62,19 @@ class BudgetListView(ProtectedAPIView):
 class BudgetDetailView(ProtectedAPIView):
     @transaction.atomic
     def get(self, request: Request, pk: int) -> Response:
-        serializer = BudgetQuerySerializer(data=request.query_params)
-        serializer.is_valid(raise_exception=True)
-        month = serializer.validated_data["month"]
-        User.objects.select_for_update().get(pk=request.user.pk)
+        values = validated_input(BudgetQuerySerializer, request.query_params)
+        month = values["month"]
+        lock_user(request.user)
         category = get_object_or_404(budgets.categories_for_month(request.user, month), pk=pk)
         return Response(budgets.budget_rows([category], request.user, month)[0])
 
     def post(self, request: Request, pk: int) -> Response:
-        serializer = BudgetInputSerializer(data=request.data)
-        serializer.is_valid(raise_exception=True)
-        return Response(budgets.save_budget(request.user, pk, serializer.validated_data))
+        values = validated_input(BudgetInputSerializer, request.data)
+        return Response(budgets.save_budget(request.user, pk, values))
 
 
 class BudgetDeleteView(ProtectedAPIView):
     def post(self, request: Request, pk: int) -> Response:
-        serializer = BudgetDeleteSerializer(data=request.data)
-        serializer.is_valid(raise_exception=True)
-        budgets.delete_budget(request.user, pk, **serializer.validated_data)
+        values = validated_input(BudgetDeleteSerializer, request.data)
+        budgets.delete_budget(request.user, pk, **values)
         return Response(status=204)

@@ -1,32 +1,37 @@
 from django.db import transaction
-from django.db.models import Q
 from django.shortcuts import get_object_or_404
 from rest_framework import serializers
-from rest_framework.pagination import PageNumberPagination
 from rest_framework.request import Request
 from rest_framework.response import Response
 
 import app.finance.services.recurring as recurring
+from app.api_helpers import (
+    RecordNameField,
+    SearchField,
+    TimezoneField,
+    paginated,
+    validated_input,
+)
 from app.finance.api.serializers import (
     MoneyField,
     StrictSerializer,
     TransactionInputSerializer,
-    valid_timezone,
 )
 from app.finance.models import Currency, RecurringFrequency, RecurringSchedule, RecurringState
+from app.finance.services.categories import category_name_contains
 from app.identity.api.views import ProtectedAPIView
-from app.identity.models import User
+from app.identity.services.locks import lock_user
+
+# Overview lists this many; the Recurring page has the rest.
+WAITING_PLANS_SHOWN = 5
 
 
 class ZoneSerializer(StrictSerializer):
-    timezone = serializers.CharField(max_length=100)
-
-    def validate_timezone(self, value: str) -> str:
-        return valid_timezone(value)
+    timezone = TimezoneField()
 
 
 class ScheduleInputSerializer(ZoneSerializer):
-    name = serializers.CharField(max_length=100)
+    name = RecordNameField()
     kind = serializers.ChoiceField(choices=["income", "expense"])
     account = serializers.IntegerField(min_value=1)
     category = serializers.IntegerField(min_value=1, allow_null=True)
@@ -66,18 +71,13 @@ class ScheduleDeleteSerializer(StrictSerializer):
 
 class ScheduleQuerySerializer(StrictSerializer):
     page = serializers.IntegerField(min_value=1, required=False)
+    timezone = TimezoneField(required=False)
     state = serializers.ChoiceField(choices=[*RecurringState.values, "all"], default="all")
     account = serializers.IntegerField(min_value=1, required=False)
     category = serializers.IntegerField(min_value=1, required=False)
-    search = serializers.CharField(
-        max_length=100, required=False, allow_blank=True, trim_whitespace=True
-    )
-    account_search = serializers.CharField(
-        max_length=100, required=False, allow_blank=True, trim_whitespace=True
-    )
-    category_search = serializers.CharField(
-        max_length=100, required=False, allow_blank=True, trim_whitespace=True
-    )
+    search = SearchField()
+    account_search = SearchField()
+    category_search = SearchField()
     kind = serializers.ChoiceField(choices=["income", "expense"], required=False)
     currency = serializers.ChoiceField(choices=Currency.choices, required=False)
     frequency = serializers.ChoiceField(choices=RecurringFrequency.choices, required=False)
@@ -130,37 +130,42 @@ class ScheduleSerializer(serializers.ModelSerializer):
         read_only_fields = fields
 
 
+class WaitingPlanSerializer(ScheduleSerializer):
+    """For plans from mark_waiting."""
+
+    waiting_count = serializers.IntegerField()
+    waiting_since = serializers.DateField(allow_null=True)
+
+    class Meta(ScheduleSerializer.Meta):
+        fields = [*ScheduleSerializer.Meta.fields, "waiting_count", "waiting_since"]
+        read_only_fields = fields
+
+
 class ScheduleListView(ProtectedAPIView):
     def get(self, request: Request) -> Response:
-        serializer = ScheduleQuerySerializer(data=request.query_params)
-        serializer.is_valid(raise_exception=True)
+        filters = validated_input(ScheduleQuerySerializer, request.query_params)
         queryset = recurring.schedules_for(request.user)
-        if serializer.validated_data["state"] != "all":
-            queryset = queryset.filter(state=serializer.validated_data["state"])
-        filters = serializer.validated_data
+        if filters["state"] != "all":
+            queryset = queryset.filter(state=filters["state"])
         if filters.get("search"):
             queryset = queryset.filter(name__icontains=filters["search"])
         if filters.get("account_search"):
             queryset = queryset.filter(account__name__icontains=filters["account_search"])
         if filters.get("category_search"):
             queryset = queryset.filter(
-                Q(category__name_en__icontains=filters["category_search"])
-                | Q(category__name_ar__icontains=filters["category_search"])
+                category_name_contains(filters["category_search"], prefix="category__")
             )
-        for field in ("account", "category"):
+        for field in ("account", "category", "kind", "currency", "frequency"):
             if field in filters:
                 queryset = queryset.filter(**{field: filters[field]})
-        for field in ("kind", "currency", "frequency"):
-            if field in filters:
-                queryset = queryset.filter(**{field: filters[field]})
-        paginator = PageNumberPagination()
-        rows = paginator.paginate_queryset(queryset, request)
-        return paginator.get_paginated_response(ScheduleSerializer(rows, many=True).data)
+        today = recurring.today_in(filters.get("timezone", request.user.timezone))
+        return paginated(
+            recurring.most_waiting_first(queryset, today), WaitingPlanSerializer, request
+        )
 
     def post(self, request: Request) -> Response:
-        serializer = ScheduleCreateSerializer(data=request.data)
-        serializer.is_valid(raise_exception=True)
-        schedule, created = recurring.save_schedule(request.user, serializer.validated_data)
+        values = validated_input(ScheduleCreateSerializer, request.data)
+        schedule, created = recurring.save_schedule(request.user, values)
         return Response(ScheduleSerializer(schedule).data, status=201 if created else 200)
 
 
@@ -171,57 +176,52 @@ class ScheduleDetailView(ProtectedAPIView):
         )
 
     def post(self, request: Request, pk: int) -> Response:
-        serializer = ScheduleUpdateSerializer(data=request.data)
-        serializer.is_valid(raise_exception=True)
-        schedule, _ = recurring.save_schedule(request.user, serializer.validated_data, pk)
+        values = validated_input(ScheduleUpdateSerializer, request.data)
+        schedule, _ = recurring.save_schedule(request.user, values, pk)
         return Response(ScheduleSerializer(schedule).data)
 
 
 class ScheduleDeleteView(ProtectedAPIView):
     def post(self, request: Request, pk: int) -> Response:
-        serializer = ScheduleDeleteSerializer(data=request.data)
-        serializer.is_valid(raise_exception=True)
-        recurring.delete_stopped_schedule(request.user, pk, serializer.validated_data["version"])
+        values = validated_input(ScheduleDeleteSerializer, request.data)
+        recurring.delete_stopped_schedule(request.user, pk, values["version"])
         return Response(status=204)
 
 
 class ScheduleStateView(ProtectedAPIView):
     def post(self, request: Request, pk: int) -> Response:
-        serializer = ScheduleStateSerializer(data=request.data)
-        serializer.is_valid(raise_exception=True)
-        return Response(
-            ScheduleSerializer(
-                recurring.change_state(request.user, pk, serializer.validated_data)
-            ).data
-        )
+        values = validated_input(ScheduleStateSerializer, request.data)
+        return Response(ScheduleSerializer(recurring.change_state(request.user, pk, values)).data)
 
 
 class PendingView(ProtectedAPIView):
     @transaction.atomic
     def get(self, request: Request, pk: int) -> Response:
-        serializer = PendingQuerySerializer(data=request.query_params)
-        serializer.is_valid(raise_exception=True)
-        User.objects.select_for_update().get(pk=request.user.pk)
+        values = validated_input(PendingQuerySerializer, request.query_params)
+        lock_user(request.user)
         schedule = get_object_or_404(recurring.schedules_for(request.user), pk=pk)
-        today = recurring.today_in(serializer.validated_data["timezone"])
+        today = recurring.today_in(values["timezone"])
         return Response(
             {
                 "schedule": ScheduleSerializer(schedule).data,
                 "today": today.isoformat(),
-                **recurring.pending(schedule, today, serializer.validated_data.get("after")),
+                **recurring.pending(schedule, today, values.get("after")),
             }
         )
 
 
+class WaitingPlansView(ProtectedAPIView):
+    def get(self, request: Request) -> Response:
+        values = validated_input(ZoneSerializer, request.query_params)
+        plans = recurring.waiting_plans(request.user, recurring.today_in(values["timezone"]))
+        shown = WaitingPlanSerializer(plans[:WAITING_PLANS_SHOWN], many=True).data
+        return Response({"count": len(plans), "results": shown})
+
+
 class ResolveView(ProtectedAPIView):
     def post(self, request: Request, pk: int, skip: bool = False) -> Response:
-        serializer = (
-            OccurrenceSerializer(data=request.data)
-            if skip
-            else ConfirmSerializer(data=request.data)
-        )
-        serializer.is_valid(raise_exception=True)
-        outcome = recurring.resolve(request.user, pk, serializer.validated_data, skip)
+        values = validated_input(OccurrenceSerializer if skip else ConfirmSerializer, request.data)
+        outcome = recurring.resolve(request.user, pk, values, skip)
         return Response(
             {
                 "scheduled_date": outcome.scheduled_date.isoformat(),
@@ -229,3 +229,9 @@ class ResolveView(ProtectedAPIView):
                 "transaction": outcome.transaction_id,
             }
         )
+
+
+class UndoSkipView(ProtectedAPIView):
+    def post(self, request: Request, pk: int) -> Response:
+        values = validated_input(OccurrenceSerializer, request.data)
+        return Response(ScheduleSerializer(recurring.undo_skip(request.user, pk, values)).data)

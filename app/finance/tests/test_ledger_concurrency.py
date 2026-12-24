@@ -14,7 +14,11 @@ from rest_framework.exceptions import APIException
 from app.finance.models import ExpenseCategory, MoneyTransaction, OpeningBalance
 from app.finance.services.accounts import accounts_for, archive_account, save_account
 from app.finance.services.categories import initialize_categories
-from app.finance.services.ledger import delete_transaction, save_transaction
+from app.finance.services.ledger import (
+    delete_transaction,
+    save_transaction,
+    undo_delete_transaction,
+)
 from app.identity.models import User, UserSettings
 
 
@@ -122,17 +126,31 @@ class LedgerConcurrencyTests(TransactionTestCase):
             accounts_for(self.user).get(pk=self.account.pk).balance_iqd, Decimal("0")
         )
 
-    def test_account_archive_and_new_spend_serialize(self) -> None:
+    def assert_archived_only_when_empty(self, account_id: int, results: list[bool]) -> None:
+        """Whichever change comes first refuses the other, so no archived account holds money."""
+        self.assertEqual(sorted(results), [False, True])
+        account = accounts_for(self.user).get(pk=account_id)
+        self.assertEqual(account.archived, results[0])
+        self.assertEqual(account.balance_iqd, Decimal("0") if results[0] else Decimal("60"))
+
+    def test_account_archive_and_new_income_serialize(self) -> None:
+        OpeningBalance.objects.filter(account=self.account).update(iqd=0)
+        income = {**self.values, "kind": "income", "category": None, "request_id": uuid4()}
         results = self.simultaneously(
             lambda: archive_account(self.user, self.account.pk, True),
-            lambda: save_transaction(self.user, {**self.values, "request_id": uuid4()}),
+            lambda: save_transaction(self.user, income),
         )
-        self.assertTrue(results[0])
-        self.assertTrue(accounts_for(self.user).get(pk=self.account.pk).archived)
-        self.assertIn(
-            accounts_for(self.user).get(pk=self.account.pk).balance_iqd,
-            [Decimal("40"), Decimal("100")],
+        self.assert_archived_only_when_empty(self.account.pk, results)
+
+    def test_undoing_a_deletion_twice_restores_the_money_once(self) -> None:
+        entry, _ = save_transaction(self.user, {**self.values, "request_id": uuid4()})
+        delete_transaction(self.user, entry.pk, entry.version)
+        results = self.simultaneously(
+            lambda: undo_delete_transaction(self.user, entry.pk, 2),
+            lambda: undo_delete_transaction(self.user, entry.pk, 2),
         )
+        self.assertEqual(sorted(results), [False, True])
+        self.assertEqual(accounts_for(self.user).get().balance_iqd, Decimal("40"))
 
     def transfer_values(self) -> dict:
         target = save_account(
@@ -213,10 +231,7 @@ class LedgerConcurrencyTests(TransactionTestCase):
             lambda: archive_account(self.user, values["destination"], True),
             lambda: save_transaction(self.user, values),
         )
-        self.assertTrue(results[0])
-        account = accounts_for(self.user).get(pk=values["destination"])
-        self.assertTrue(account.archived)
-        self.assertEqual(account.balance_iqd, Decimal("60") if results[1] else Decimal("0"))
+        self.assert_archived_only_when_empty(values["destination"], results)
 
     def exchange_values(self) -> dict:
         OpeningBalance.objects.filter(account=self.account).update(usd=Decimal("20"))

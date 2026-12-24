@@ -25,7 +25,7 @@ class AccountConcurrencyTests(TransactionTestCase):
         self.values = {
             "name": "Wallet",
             "group": self.group.pk,
-            "opening_iqd": Decimal("1.25"),
+            "opening_iqd": Decimal("0"),
             "opening_usd": Decimal("0"),
         }
         self.account = save_account(self.user, self.values)
@@ -66,7 +66,6 @@ class AccountConcurrencyTests(TransactionTestCase):
         self.assertFalse(
             UserSettings.objects.filter(user=self.user, default_account__isnull=False).exists()
         )
-        self.assertEqual(OpeningBalance.objects.get(account=self.account).iqd, Decimal("1.25"))
 
     def test_simultaneous_category_setup_creates_one_starter_set(self) -> None:
         results = self.simultaneously(

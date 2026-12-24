@@ -1,10 +1,10 @@
 import re
 from datetime import date
 from decimal import Decimal
-from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from rest_framework import serializers
 
+from app.api_helpers import RecordNameField, SearchField, TimezoneField
 from app.finance.models import (
     Account,
     AccountGroup,
@@ -34,13 +34,17 @@ class MonthField(serializers.CharField):
             raise serializers.ValidationError("Choose a valid calendar month.") from None
 
 
-class GroupInputSerializer(StrictSerializer):
-    name = serializers.CharField(max_length=100)
+class OptionalTimezoneSerializer(StrictSerializer):
+    timezone = TimezoneField(required=False)
+
+
+class NameInputSerializer(StrictSerializer):
+    name = RecordNameField()
 
 
 class CategoryInputSerializer(StrictSerializer):
-    name_en = serializers.CharField(max_length=100, allow_blank=True, default="")
-    name_ar = serializers.CharField(max_length=100, allow_blank=True, default="")
+    name_en = RecordNameField(allow_blank=True, default="")
+    name_ar = RecordNameField(allow_blank=True, default="")
 
     def validate(self, attrs: dict) -> dict:
         if not attrs["name_en"] and not attrs["name_ar"]:
@@ -73,11 +77,15 @@ class TargetMoneyField(MoneyField):
         return super().validate_empty_values(data)
 
 
-class AccountInputSerializer(GroupInputSerializer):
+class AccountInputSerializer(NameInputSerializer):
     group = serializers.IntegerField(min_value=1, allow_null=True)
     target_iqd = TargetMoneyField(allow_null=True, required=False)
     target_usd = TargetMoneyField(allow_null=True, required=False)
     target_version = serializers.IntegerField(min_value=1, required=False)
+    opening_iqd = MoneyField(required=False)
+    opening_usd = MoneyField(required=False)
+    opening_date = serializers.DateField(input_formats=["%Y-%m-%d"], required=False)
+    timezone = TimezoneField(required=False)
 
     def validate(self, attrs: dict) -> dict:
         for field in ("target_iqd", "target_usd"):
@@ -91,14 +99,25 @@ class AccountInputSerializer(GroupInputSerializer):
 class AccountCreateSerializer(AccountInputSerializer):
     opening_iqd = MoneyField()
     opening_usd = MoneyField()
-    timezone = serializers.CharField(max_length=100, required=False)
-
-    def validate_timezone(self, value: str) -> str:
-        return valid_timezone(value)
 
 
 class ArchiveSerializer(StrictSerializer):
     archived = serializers.BooleanField()
+
+
+class CategoryArchiveSerializer(ArchiveSerializer, OptionalTimezoneSerializer):
+    """The device decides which month is the current one for the budget rule."""
+
+
+class ArchivableFilterSerializer(serializers.Serializer):
+    """List filters shared by accounts, groups and categories."""
+
+    archived = serializers.ChoiceField(
+        choices=["true", "false", "all"],
+        default="false",
+        error_messages={"invalid_choice": "Choose true, false or all."},
+    )
+    search = SearchField(error_messages={"max_length": "Use at most 100 characters."})
 
 
 class GroupSerializer(serializers.ModelSerializer):
@@ -117,6 +136,7 @@ class OpeningSerializer(serializers.ModelSerializer):
 
 class AccountSerializer(serializers.ModelSerializer):
     group_name = serializers.CharField(source="group.name", default=None)
+    group_archived = serializers.BooleanField(source="group.archived", default=False)
     balance_iqd = serializers.DecimalField(max_digits=18, decimal_places=2)
     balance_usd = serializers.DecimalField(max_digits=18, decimal_places=2)
     opening = OpeningSerializer()
@@ -128,6 +148,7 @@ class AccountSerializer(serializers.ModelSerializer):
             "name",
             "group",
             "group_name",
+            "group_archived",
             "archived",
             "created_at",
             "balance_iqd",
@@ -138,14 +159,6 @@ class AccountSerializer(serializers.ModelSerializer):
             "opening",
         ]
         read_only_fields = fields
-
-
-def valid_timezone(value: str) -> str:
-    try:
-        ZoneInfo(value)
-    except (ZoneInfoNotFoundError, ValueError) as error:
-        raise serializers.ValidationError("Choose a valid device timezone.") from error
-    return value
 
 
 class TransactionInputSerializer(StrictSerializer):
@@ -165,7 +178,7 @@ class TransactionInputSerializer(StrictSerializer):
     amount = MoneyField()
     date = serializers.DateField(input_formats=["%Y-%m-%d"])
     note = serializers.CharField(max_length=500, allow_blank=True, default="")
-    timezone = serializers.CharField(max_length=100)
+    timezone = TimezoneField()
 
     def to_internal_value(self, data: object) -> dict:
         if (
@@ -175,9 +188,6 @@ class TransactionInputSerializer(StrictSerializer):
         ):
             raise serializers.ValidationError({"exchange_rate": ["Use a decimal string."]})
         return super().to_internal_value(data)
-
-    def validate_timezone(self, value: str) -> str:
-        return valid_timezone(value)
 
     def validate(self, attrs: dict) -> dict:
         if attrs["amount"] <= 0:
@@ -219,12 +229,8 @@ class TransactionDeleteSerializer(StrictSerializer):
 class ActivityFilterSerializer(StrictSerializer):
     account = serializers.IntegerField(min_value=1, required=False)
     category = serializers.IntegerField(min_value=1, required=False)
-    account_search = serializers.CharField(
-        max_length=100, required=False, allow_blank=True, trim_whitespace=True
-    )
-    category_search = serializers.CharField(
-        max_length=100, required=False, allow_blank=True, trim_whitespace=True
-    )
+    account_search = SearchField()
+    category_search = SearchField()
     kind = serializers.ChoiceField(choices=TransactionKind.choices, required=False)
     currency = serializers.ChoiceField(choices=Currency.choices, required=False)
     start = serializers.DateField(input_formats=["%Y-%m-%d"], required=False)

@@ -36,7 +36,7 @@ class RegistrationTests(TestCase):
 
     def register_and_receive(self) -> str:
         self.assertEqual(self.post("register", self.data).status_code, 202)
-        return re.search(r"[0-9]{6}", mail.outbox[-1].body).group()
+        return re.search(r"(?m)^[0-9]{6}$", mail.outbox[-1].body).group()
 
     def test_registration_sends_without_worker_but_does_not_create_user(self) -> None:
         code = self.register_and_receive()
@@ -100,13 +100,102 @@ class RegistrationTests(TestCase):
         self.assertEqual(self.post("verify-email", {"code": code}).status_code, 400)
         self.assertEqual(self.post("verify-email", {"code": "222222"}).status_code, 200)
 
-    def test_existing_user_is_not_overwritten_or_disclosed(self) -> None:
+    def test_taken_name_is_rejected_whatever_its_letter_case(self) -> None:
+        User.objects.create_user("owner@example.com", display_name="Test Person", language="en")
+        lookalikes = (
+            " TEST person ",
+            "Test  Person",
+            "Test\u200b Person",
+            "Test\u00a0Person",
+            "\uff34est Person",
+        )
+        for display_name in lookalikes:
+            with self.subTest(display_name=ascii(display_name)):
+                response = self.post("register", {**self.data, "display_name": display_name})
+                self.assertEqual(response.status_code, 400)
+                self.assertEqual(list(response.json()), ["display_name"])
+                self.assertIn("already taken", response.json()["display_name"][0])
+        self.assertFalse(Registration.objects.exists())
+        self.assertEqual(mail.outbox, [])
+
+    def test_arabic_name_typed_another_way_is_the_same_name(self) -> None:
+        User.objects.create_user("owner@example.com", display_name="أحمد", language="ar")
+        decomposed = "\u0627\u0654\u062d\u0645\u062f"
+        response = self.post("register", {**self.data, "display_name": decomposed})
+        self.assertEqual(list(response.json()), ["display_name"])
+
+    def test_name_needs_a_visible_letter_or_number_and_a_bounded_length(self) -> None:
+        for display_name in ("\u200b", " . ", "\u3164", "\u2800", "\ufdfa" * 50):
+            with self.subTest(display_name=ascii(display_name)):
+                response = self.post("register", {**self.data, "display_name": display_name})
+                self.assertEqual(response.status_code, 400)
+                self.assertEqual(list(response.json()), ["display_name"])
+
+    def test_password_cannot_copy_the_name(self) -> None:
+        response = self.post(
+            "register",
+            {**self.data, "display_name": "Robertson Family", "password": "robertson family"},
+        )
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(list(response.json()), ["password"])
+
+    def test_refused_draft_cannot_later_create_an_account_without_a_password(self) -> None:
+        code = self.register_and_receive()
+        winner = User.objects.create_user(
+            "faster@example.com", display_name="Test Person", language="en"
+        )
+        self.assertEqual(self.post("verify-email", {"code": code}).status_code, 400)
+        winner.delete()
+        response = self.post("resend-code")
+        self.assertEqual(response.status_code, 400)
+        self.assertIn("sign up again", response.json()["code"][0])
+        self.assertEqual(self.post("verify-email", {"code": code}).status_code, 400)
+        self.assertFalse(User.objects.exists())
+
+    def test_resend_without_a_sign_up_says_so(self) -> None:
+        response = self.post("resend-code")
+        self.assertEqual(response.status_code, 400)
+        self.assertIn("sign up again", response.json()["code"][0])
+        self.assertEqual(mail.outbox, [])
+
+    def test_mistyped_email_can_be_corrected_by_signing_up_again(self) -> None:
+        self.post("register", {**self.data, "email": "mistyped@example.com"})
+        old_code = re.search(r"(?m)^[0-9]{6}$", mail.outbox[-1].body).group()
+        code = self.register_and_receive()
+        if old_code != code:
+            self.assertEqual(self.post("verify-email", {"code": old_code}).status_code, 400)
+        self.assertEqual(self.post("verify-email", {"code": code}).status_code, 200)
+        self.assertEqual(User.objects.get().email, self.data["email"])
+
+    def test_name_taken_before_verification_is_explained_and_creates_no_user(self) -> None:
+        code = self.register_and_receive()
+        User.objects.create_user("faster@example.com", display_name="test person", language="en")
+        response = self.post("verify-email", {"code": code})
+        self.assertEqual(response.status_code, 400)
+        self.assertIn("name is already taken", response.json()["code"][0])
+        self.assertFalse(User.objects.filter(email=self.data["email"]).exists())
+
+    def test_name_uniqueness_is_enforced_in_database(self) -> None:
+        User.objects.create_user("first@example.com", display_name="Sara", language="en")
+        with self.assertRaises(IntegrityError), transaction.atomic():
+            User.objects.create_user("second@example.com", display_name="SARA", language="en")
+
+    def test_taken_checks_stay_behind_the_address_request_limit(self) -> None:
+        User.objects.create_user(self.data["email"], display_name="Owner", language="en")
+        for _ in range(20):
+            self.assertEqual(self.post("register", self.data).status_code, 400)
+        self.assertEqual(self.post("register", self.data).status_code, 429)
+
+    def test_existing_email_is_rejected_and_its_account_is_not_changed(self) -> None:
         original = User.objects.create_user(
             self.data["email"], "Original passphrase 337!", display_name="Original", language="en"
         )
-        response = self.post("register", self.data)
-        self.assertEqual(response.status_code, 202)
-        self.assertFalse(hasattr(mail, "outbox") and mail.outbox)
+        response = self.post("register", {**self.data, "email": "TEST@example.com"})
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(list(response.json()), ["email"])
+        self.assertIn("already has an account", response.json()["email"][0])
+        self.assertFalse(Registration.objects.exists())
+        self.assertEqual(mail.outbox, [])
         original.refresh_from_db()
         self.assertEqual(original.display_name, "Original")
         self.assertTrue(original.check_password("Original passphrase 337!"))
@@ -175,7 +264,7 @@ class RegistrationTests(TestCase):
 
     def test_email_failure_has_generic_response_and_counts_toward_limit(self) -> None:
         with patch(
-            "app.identity.services.registration.send_mail",
+            "app.identity.services.email_codes.send_mail",
             side_effect=RuntimeError("private credentials"),
         ):
             for _ in range(3):
@@ -188,7 +277,7 @@ class RegistrationTests(TestCase):
 
     def test_failed_resend_invalidates_old_code(self) -> None:
         code = self.register_and_receive()
-        with patch("app.identity.services.registration.send_mail", side_effect=TimeoutError):
+        with patch("app.identity.services.email_codes.send_mail", side_effect=TimeoutError):
             self.assertEqual(self.post("resend-code").status_code, 503)
         self.assertEqual(self.post("verify-email", {"code": code}).status_code, 400)
 

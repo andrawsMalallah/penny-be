@@ -116,7 +116,7 @@ class RecurringTests(TestCase):
         )
 
     def test_delete_stopped_plan_hides_it_and_keeps_outcomes(self) -> None:
-        plan = self.create()
+        plan = self.create(start_date="9999-01-31")
         self.assertEqual(
             self.post(f"{plan['id']}/delete/", version=plan["version"]).status_code, 400
         )
@@ -210,7 +210,7 @@ class RecurringTests(TestCase):
         self.assertEqual(RecurringSchedule.objects.count(), 1)
 
     @patch("app.finance.services.recurring.today_in", return_value=date(2026, 3, 15))
-    def test_confirm_once_ordinary_transaction_and_delete_never_reopens(self, _today) -> None:
+    def test_confirm_once_ordinary_transaction_and_delete_reopens_its_date(self, _today) -> None:
         schedule = self.create()
         result = self.resolve(schedule, "2026-01-31")
         self.assertEqual(result.status_code, 200, result.json())
@@ -221,7 +221,7 @@ class RecurringTests(TestCase):
         self.assertEqual(entry.date, date(2026, 3, 2))
         self.assertEqual(entry.amount, Decimal("25"))
         delete_transaction(self.user, entry.pk, entry.version)
-        self.assertEqual(self.pending(schedule)["results"], ["2026-02-28"])
+        self.assertEqual(self.pending(schedule)["results"], ["2026-01-31", "2026-02-28"])
         self.assertEqual(RecurringOutcome.objects.count(), 1)
 
     @patch("app.finance.services.recurring.today_in", return_value=date(2026, 3, 15))
@@ -247,7 +247,7 @@ class RecurringTests(TestCase):
         self.assertFalse(MoneyTransaction.objects.exists())
         self.assertEqual(RecurringSchedule.objects.get().version, 1)
 
-    def test_pause_resume_skips_gap_stop_preserves_pending_and_is_permanent(self) -> None:
+    def test_pause_resume_skips_gap_and_stop_is_permanent(self) -> None:
         with patch("app.finance.services.recurring.today_in", return_value=date(2026, 1, 1)):
             schedule = self.create()
         with patch("app.finance.services.recurring.today_in", return_value=date(2026, 2, 15)):
@@ -257,12 +257,33 @@ class RecurringTests(TestCase):
             resumed = self.state(paused, "active").json()
         with patch("app.finance.services.recurring.today_in", return_value=date(2026, 5, 1)):
             self.assertEqual(self.pending(resumed)["results"], ["2026-01-31", "2026-04-30"])
+            for day in ("2026-01-31", "2026-04-30"):
+                self.assertEqual(self.resolve(resumed, day, skip=True).status_code, 200)
+                resumed["version"] += 1
             stopped = self.state(resumed, "stopped").json()
         with patch("app.finance.services.recurring.today_in", return_value=date(2026, 7, 1)):
-            self.assertEqual(self.pending(stopped)["results"], ["2026-01-31", "2026-04-30"])
+            self.assertEqual(self.pending(stopped)["results"], [])
             self.assertEqual(self.state(stopped, "active").status_code, 400)
             self.assertEqual(self.update(stopped).status_code, 400)
-            self.assertEqual(self.resolve(stopped, "2026-01-31", skip=True).status_code, 200)
+
+    def test_plan_with_unanswered_dates_cannot_be_stopped(self) -> None:
+        refusal = {"state": ["Confirm or skip this plan's waiting payments before stopping it."]}
+        with patch("app.finance.services.recurring.today_in", return_value=date(2026, 3, 1)):
+            plan = self.create()  # Due on 31 January and 28 February.
+            self.assertEqual(self.pending(plan)["results"], ["2026-01-31", "2026-02-28"])
+            refused = self.state(plan, "stopped")
+            self.assertEqual((refused.status_code, refused.json()), (400, refusal))
+            # Pausing first is not a way around the rule.
+            plan = self.state(plan, "paused").json()
+            self.assertEqual(self.state(plan, "stopped").json(), refusal)
+            self.assertEqual(self.resolve(plan, "2026-01-31").status_code, 200)
+            plan["version"] += 1
+            self.assertEqual(self.pending(plan)["results"], ["2026-02-28"])
+            self.assertEqual(self.state(plan, "stopped").json(), refusal)
+            self.assertEqual(self.resolve(plan, "2026-02-28", skip=True).status_code, 200)
+            plan["version"] += 1
+            self.assertEqual(self.pending(plan)["results"], [])
+            self.assertEqual(self.state(plan, "stopped").status_code, 200)
 
     def test_timing_edit_preserves_pending_and_details_update_without_money(self) -> None:
         with patch("app.finance.services.recurring.today_in", return_value=date(2026, 1, 1)):
@@ -327,8 +348,104 @@ class RecurringTests(TestCase):
         self.account.archived = True
         self.account.save(update_fields=["archived"])
         self.assertEqual(self.post(**{**self.values, "request_id": str(uuid4())}).status_code, 400)
-        self.assertEqual(self.update(schedule, amount="30").status_code, 200)
-        self.assertEqual(self.resolve({**schedule, "version": 2}, "2026-01-31").status_code, 400)
+        self.assertEqual(self.update(schedule, amount="30").status_code, 400)
+        self.assertEqual(self.resolve(schedule, "2026-01-31").status_code, 400)
+
+    def waiting(self, zone: str = "UTC") -> dict:
+        response = self.client.get("/api/v1/recurring/waiting/", {"timezone": zone})
+        self.assertEqual(response.status_code, 200, response.content)
+        return response.json()
+
+    def waiting_dates(self) -> list[tuple[str, str]]:
+        return [(plan["name"], plan["waiting_since"]) for plan in self.waiting()["results"]]
+
+    @patch("app.finance.services.recurring.today_in", return_value=date(2026, 3, 1))
+    def test_waiting_plans_show_their_oldest_unanswered_date(self, _today) -> None:
+        self.assertEqual(self.waiting(), {"count": 0, "results": []})
+        self.create(name="Gym", frequency="weekly", start_date="2026-02-26")
+        self.create(name="Later", start_date="2026-03-02")
+        plan = self.create()  # Due on 31 January and 28 February.
+        self.assertEqual(self.waiting_dates(), [("Rent", "2026-01-31"), ("Gym", "2026-02-26")])
+        self.assertEqual(self.resolve(plan, "2026-01-31", skip=True).status_code, 200)
+        self.assertEqual(self.waiting_dates(), [("Gym", "2026-02-26"), ("Rent", "2026-02-28")])
+        plan["version"] = 2
+        self.assertEqual(self.resolve(plan, "2026-02-28", skip=True).status_code, 200)
+        self.assertEqual(self.waiting_dates(), [("Gym", "2026-02-26")])
+        undone = self.post(
+            f"{plan['id']}/undo-skip/", version=3, scheduled_date="2026-02-28", timezone="UTC"
+        )
+        self.assertEqual(undone.status_code, 200)
+        self.assertEqual(self.waiting_dates(), [("Gym", "2026-02-26"), ("Rent", "2026-02-28")])
+
+    @patch("app.finance.services.recurring.today_in", return_value=date(2026, 3, 15))
+    def test_plan_waits_again_when_the_recorded_payment_is_deleted(self, _today) -> None:
+        plan = self.create(start_date="2026-02-28")
+        self.assertEqual(self.resolve(plan, "2026-02-28").status_code, 200)
+        self.assertEqual(self.waiting()["count"], 0)
+        entry = MoneyTransaction.objects.get()
+        delete_transaction(self.user, entry.pk, entry.version)
+        self.assertEqual(self.waiting_dates(), [("Rent", "2026-02-28")])
+
+    @patch("app.finance.services.recurring.today_in", return_value=date(2026, 2, 1))
+    def test_waiting_keeps_paused_plans_and_leaves_out_stopped_ones(self, _today) -> None:
+        paused = self.create(name="Paused")
+        self.assertEqual(self.state(paused, "paused").status_code, 200)
+        stopped = self.create(name="Stopped")
+        self.assertEqual(self.resolve(stopped, "2026-01-31").status_code, 200)
+        stopped["version"] += 1
+        self.assertEqual(self.state(stopped, "stopped").status_code, 200)
+        # Its recorded payment is deleted, but a stopped plan asks for nothing any more.
+        entry = MoneyTransaction.objects.get()
+        delete_transaction(self.user, entry.pk, entry.version)
+        self.assertEqual(self.waiting_dates(), [("Paused", "2026-01-31")])
+        self.client.force_login(self.other)
+        self.assertEqual(self.waiting()["count"], 0)
+
+    def test_waiting_is_bounded_and_uses_the_device_day(self) -> None:
+        for index in range(7):
+            self.create(name=f"Plan {index}", start_date="2026-02-01")
+        # 22:00 on 31 January in UTC is already February in Baghdad.
+        now = datetime(2026, 1, 31, 22, tzinfo=UTC)
+        with patch("app.finance.services.ledger.timezone.now", return_value=now):
+            self.assertEqual(self.waiting("UTC")["count"], 0)
+            baghdad = self.waiting("Asia/Baghdad")
+        self.assertEqual((baghdad["count"], len(baghdad["results"])), (7, 5))
+        with self.assertNumQueries(3):
+            self.assertEqual(len(recurring.waiting_plans(self.user, date(2026, 2, 1))), 7)
+        self.assertEqual(self.client.get("/api/v1/recurring/waiting/").status_code, 400)
+        self.client.logout()
+        self.assertEqual(self.client.get("/api/v1/recurring/waiting/").status_code, 403)
+
+    def test_list_puts_plans_with_the_most_waiting_payments_first(self) -> None:
+        def listed(**filters: object) -> list[tuple[str, int, str | None]]:
+            response = self.client.get("/api/v1/recurring/", {"timezone": "UTC", **filters})
+            self.assertEqual(response.status_code, 200, response.content)
+            return [
+                (plan["name"], plan["waiting_count"], plan["waiting_since"])
+                for plan in response.json()["results"]
+            ]
+
+        with patch("app.finance.services.recurring.today_in", return_value=date(2026, 3, 1)):
+            self.create(name="Answered later", start_date="2026-03-02")
+            self.create(name="Bills")  # Due on 31 January and 28 February.
+            gym = self.create(name="Gym", frequency="weekly", start_date="2026-02-01")
+            self.create(name="Rent")
+            weekly = ("Gym", 5, "2026-02-01")
+            monthly = [("Bills", 2, "2026-01-31"), ("Rent", 2, "2026-01-31")]
+            self.assertEqual(listed(), [weekly, *monthly, ("Answered later", 0, None)])
+            for day in ("2026-02-01", "2026-02-08", "2026-02-15", "2026-02-22"):
+                self.assertEqual(self.resolve(gym, day, skip=True).status_code, 200)
+                gym["version"] += 1
+            self.assertEqual(listed(search="g"), [("Gym", 1, "2026-03-01")])
+            self.assertEqual(self.state(gym, "paused").status_code, 200)
+            self.assertEqual(listed(state="paused"), [("Gym", 1, "2026-03-01")])
+            self.create(name="Ancient", frequency="weekly", start_date="2024-01-01")
+            self.assertEqual(listed()[0], ("Ancient", 100, "2024-01-01"))
+            with self.assertNumQueries(3):
+                recurring.most_waiting_first(recurring.schedules_for(self.user), date(2026, 3, 1))
+        self.assertEqual(
+            self.client.get("/api/v1/recurring/", {"timezone": "bad"}).status_code, 400
+        )
 
     def test_long_backlog_paging_and_resolved_scan_bounds(self) -> None:
         schedule = self.create(start_date="2024-01-01", frequency="weekly")
